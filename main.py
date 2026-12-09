@@ -58,9 +58,43 @@ def get_result_cache():
 # BUILD THE WEB INTERFACE WITH STREAMLIT
 def show_login_screen():
     st.write("Log in or create a free account to analyze your resume.")
+
+    # Add a refresh button for OAuth users
+    st.info("💡 If you just signed in with Google or magic link, click the button below:")
+    if st.button("🔄 Refresh to check login status", use_container_width=True):
+        auth.check_existing_session()
+        st.rerun()
+
     login_tab, signup_tab = st.tabs(["Log in", "Sign up"])
 
     with login_tab:
+        # Add Google Sign-In button
+        if st.button("🔵 Sign in with Google", use_container_width=True):
+            oauth_url, message = auth.sign_in_with_google()
+            if oauth_url:
+                # In Streamlit, we can't directly redirect, so we show the link
+                st.markdown(f"### Click this link to sign in with Google:")
+                st.markdown(f"[Sign in with Google]({oauth_url})")
+                st.warning("⚠️ **After signing in, you'll be redirected back here. Click the 'Refresh to check login status' button above.**")
+            else:
+                st.error(message)
+
+        st.markdown("---")
+
+        # Add Magic Link option
+        with st.expander("Or sign in with magic link (no password)"):
+            magic_email = st.text_input("Email for magic link", key="magic_email")
+            if st.button("Send magic link", key="send_magic"):
+                ok, message = auth.sign_in_with_magic_link(magic_email.strip())
+                if ok:
+                    st.success(message)
+                else:
+                    st.error(message)
+
+        st.markdown("---")
+        st.write("Or sign in with email and password:")
+
+        # Existing email/password form
         with st.form("login_form"):
             email = st.text_input("Email")
             password = st.text_input("Password", type="password")
@@ -73,6 +107,32 @@ def show_login_screen():
                 st.error(message)
 
     with signup_tab:
+        # Add Google Sign-Up button
+        if st.button("🔵 Sign up with Google", use_container_width=True):
+            oauth_url, message = auth.sign_in_with_google()
+            if oauth_url:
+                st.markdown(f"### Click this link to sign up with Google:")
+                st.markdown(f"[Sign up with Google]({oauth_url})")
+                st.warning("⚠️ **After signing up, you'll be redirected back here. Click the 'Refresh to check login status' button above.**")
+            else:
+                st.error(message)
+
+        st.markdown("---")
+
+        # Add Magic Link sign-up option
+        with st.expander("Or sign up with magic link (no password)"):
+            magic_email = st.text_input("Email for magic link", key="signup_magic_email")
+            if st.button("Send magic link", key="send_signup_magic"):
+                ok, message = auth.sign_in_with_magic_link(magic_email.strip())
+                if ok:
+                    st.success(message)
+                else:
+                    st.error(message)
+
+        st.markdown("---")
+        st.write("Or sign up with email and password:")
+
+        # Existing email/password form
         with st.form("signup_form"):
             new_email = st.text_input("Email", key="signup_email")
             new_password = st.text_input("Choose a password (8+ characters)", type="password", key="signup_password")
@@ -647,6 +707,10 @@ def show_export():
 
 st.set_page_config(page_title="Optima", page_icon="🤖")
 st.title("Optima")
+
+# Check for existing OAuth session before showing login screen
+auth.check_existing_session()
+
 user = auth.current_user()
 if user is None:
     show_login_screen()

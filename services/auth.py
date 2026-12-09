@@ -39,6 +39,25 @@ def get_client():
     return st.session_state["supabase_client"]
 
 
+def check_existing_session():
+    """Checks if there's an existing session from OAuth and sets the user if so."""
+    client = get_client()
+    if client is None:
+        return
+
+    try:
+        # Try to get the current session from Supabase
+        # This will check if there's a valid session stored in the client
+        user_response = client.auth.get_user()
+        if user_response and user_response.user:
+            st.session_state["user"] = user_response.user
+            logger.info(f"Restored session for user: {user_response.user.email}")
+    except Exception as e:
+        # No session exists or error getting it - that's fine
+        logger.debug(f"No existing session found: {e}")
+        pass
+
+
 def current_user():
     """Returns the logged-in user, or None if nobody is logged in."""
     return st.session_state.get("user")
@@ -97,6 +116,49 @@ def sign_in(email, password):
 
     st.session_state["user"] = response.user
     return True, ""
+
+
+def sign_in_with_google():
+    """Initiates Google OAuth sign-in. Returns the OAuth URL to redirect to."""
+    client = get_client()
+    if client is None:
+        return None, "Login is not set up yet. Please try again later."
+
+    # Get the redirect URL from environment
+    redirect_url = _get_setting("GOOGLE_OAUTH_REDIRECT_URL")
+    if not redirect_url:
+        return None, "Google OAuth is not configured. Please contact support."
+
+    try:
+        # Get the OAuth URL from Supabase
+        response = client.auth.sign_in_with_oauth({
+            "provider": "google",
+            "options": {
+                "redirect_to": redirect_url
+            }
+        })
+        return response.url, ""
+    except Exception as e:
+        logger.error(f"Google OAuth error: {type(e).__name__}: {e}")
+        return None, "We couldn't start Google sign-in. Please try again."
+
+
+def sign_in_with_magic_link(email):
+    """Sends a magic link to the user's email. Returns (success, message)."""
+
+    if not _is_valid_email(email):
+        return False, "Please enter a valid email address."
+
+    client = get_client()
+    if client is None:
+        return False, "Login is not set up yet. Please try again later."
+
+    try:
+        response = client.auth.sign_in_with_otp({"email": email})
+        return True, "Check your email! We sent you a magic link to log in."
+    except Exception as e:
+        logger.error(f"Magic link error: {type(e).__name__}: {e}")
+        return False, "We couldn't send the magic link. Check your email address and try again."
 
 
 def sign_out():
