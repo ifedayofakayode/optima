@@ -38,7 +38,7 @@ class MagicLinkVerifyRequest(BaseModel):
 
 
 def _is_valid_email(email: str) -> bool:
-    return re.match(r"^[\w\.-]+@[\w\.-]+\.\w+$", email) is not None
+    return re.match(r"^[\w.+-]+@[\w\.-]+\.\w+$", email) is not None
 
 
 def _validate_signup(email: str, password: str):

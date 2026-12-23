@@ -25,7 +25,7 @@ def _get_setting(name):
 
 def _is_valid_email(email):
     """Basic email format validation."""
-    pattern = r"^[\w\.-]+@[\w\.-]+\.\w+$"
+    pattern = r"^[\w.+-]+@[\w\.-]+\.\w+$"
     return re.match(pattern, email) is not None
 
 def get_client():
