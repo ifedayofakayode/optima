@@ -69,8 +69,12 @@ def signup(body: Credentials, request: Request, response: Response):
             "password": body.password,
             "options": {"email_redirect_to": f"{base_url}/auth/callback"},
         })
-    except Exception:
-        raise HTTPException(status_code=400, detail="We couldn't create your account. Check your email address and try again.")
+    except Exception as exc:
+        logger.warning("Signup failed for %s: %s", body.email, exc)
+        detail = getattr(exc, "message", None) or str(exc) or ""
+        if not detail:
+            detail = "We couldn't create your account. Check your email address and try again."
+        raise HTTPException(status_code=400, detail=detail)
 
     if result.session:
         set_auth_cookies(response, result.session)
