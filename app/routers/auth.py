@@ -2,7 +2,7 @@ import logging
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from httpx import QueryParams
 from pydantic import BaseModel
 from supabase_auth.helpers import generate_pkce_challenge, generate_pkce_verifier
@@ -17,6 +17,35 @@ MIN_PASSWORD_LENGTH = 8
 OAUTH_CODE_VERIFIER_COOKIE = "sb_oauth_code_verifier"
 OAUTH_CODE_VERIFIER_KEY = "supabase.auth.token-code-verifier"
 MAGIC_LINK_VERIFIER_COOKIE = "sb_magic_link_verifier"
+
+MAGIC_LINK_FRAGMENT_PAGE = """<!doctype html>
+<html><head><meta charset="utf-8"><title>Logging in</title></head>
+<body style="font-family:system-ui;max-width:480px;margin:80px auto;text-align:center">
+<p id="msg">Logging you in...</p>
+<script>
+(function () {
+  var params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+  var access = params.get("access_token");
+  var refresh = params.get("refresh_token");
+  var msg = document.getElementById("msg");
+  if (!access || !refresh) {
+    msg.textContent = "This link is invalid or has expired. Please request a new one.";
+    return;
+  }
+  fetch("/auth/magic-link/session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({ access_token: access, refresh_token: refresh })
+  }).then(function (res) {
+    if (res.ok) { window.location.replace("/"); }
+    else { msg.textContent = "Login failed. Please request a new link."; }
+  }).catch(function () {
+    msg.textContent = "Login failed. Please check your connection and try again.";
+  });
+})();
+</script>
+</body></html>"""
 
 
 def _app_base_url(request: Request) -> str:
@@ -259,8 +288,7 @@ def magic_link_callback(
                 "type": type,
             })
         else:
-            logger.warning("Magic link callback missing token. Query params: %s", dict(request.query_params))
-            raise HTTPException(status_code=400, detail="Missing magic link token")
+            return HTMLResponse(MAGIC_LINK_FRAGMENT_PAGE)
     except HTTPException:
         raise
     except Exception:
@@ -275,6 +303,27 @@ def magic_link_callback(
     set_auth_cookies(redirect, result.session)
     redirect.delete_cookie(MAGIC_LINK_VERIFIER_COOKIE)
     return redirect
+
+
+class MagicLinkSessionRequest(BaseModel):
+    access_token: str
+    refresh_token: str
+
+
+@router.post("/magic-link/session")
+def magic_link_session(body: MagicLinkSessionRequest, response: Response):
+    client = create_client()
+    try:
+        client.auth.set_session(body.access_token, body.refresh_token)
+        session = client.auth.get_session()
+    except Exception:
+        raise HTTPException(status_code=401, detail="Magic link login failed. Please try again.")
+
+    if not session or not session.user:
+        raise HTTPException(status_code=401, detail="Magic link login failed. Please try again.")
+
+    set_auth_cookies(response, session)
+    return {"ok": True}
 
 
 @router.post("/logout")
