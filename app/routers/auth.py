@@ -3,7 +3,9 @@ import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
+from httpx import QueryParams
 from pydantic import BaseModel
+from supabase_auth.helpers import generate_pkce_challenge, generate_pkce_verifier
 
 from app.config import APP_URL, IS_PRODUCTION
 from app.deps import AuthContext, DictStorage, clear_auth_cookies, create_client, get_auth_context, set_auth_cookies
@@ -14,6 +16,7 @@ logger = logging.getLogger(__name__)
 MIN_PASSWORD_LENGTH = 8
 OAUTH_CODE_VERIFIER_COOKIE = "sb_oauth_code_verifier"
 OAUTH_CODE_VERIFIER_KEY = "supabase.auth.token-code-verifier"
+MAGIC_LINK_VERIFIER_COOKIE = "sb_magic_link_verifier"
 
 
 def _app_base_url(request: Request) -> str:
@@ -169,23 +172,41 @@ def oauth_callback(
 
 
 @router.post("/magic-link")
-def send_magic_link(body: MagicLinkRequest, request: Request):
+def send_magic_link(body: MagicLinkRequest, request: Request, response: Response):
     if not _is_valid_email(body.email.strip()):
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
 
     base_url = _app_base_url(request)
     client = create_client()
+    verifier = generate_pkce_verifier()
+    challenge = generate_pkce_challenge(verifier)
     try:
-        client.auth.sign_in_with_otp({
-            "email": body.email.strip(),
-            "options": {
-                "email_redirect_to": f"{base_url}/auth/magic-link/callback",
-                "should_create_user": True,
+        client.auth._request(
+            "POST",
+            "otp",
+            query=QueryParams({
+                "code_challenge": challenge,
+                "code_challenge_method": "s256",
+            }),
+            redirect_to=f"{base_url}/auth/magic-link/callback",
+            body={
+                "email": body.email.strip(),
+                "create_user": True,
+                "gotrue_meta_security": {"captcha_token": None},
             },
-        })
-    except Exception:
+        )
+    except Exception as exc:
+        logger.warning("Magic link send failed for %s: %s", body.email, exc)
         raise HTTPException(status_code=400, detail="We couldn't send the magic link. Check your email address and try again.")
 
+    response.set_cookie(
+        MAGIC_LINK_VERIFIER_COOKIE,
+        verifier,
+        httponly=True,
+        secure=IS_PRODUCTION,
+        samesite="lax",
+        max_age=60 * 60,
+    )
     return {"ok": True, "message": "Check your email! We sent you a magic link to log in."}
 
 
@@ -224,12 +245,13 @@ def magic_link_callback(
     if error:
         raise HTTPException(status_code=400, detail=error)
 
+    verifier = request.cookies.get(MAGIC_LINK_VERIFIER_COOKIE)
     client = create_client()
     try:
         if code:
             result = client.auth.exchange_code_for_session({
                 "auth_code": code,
-                "code_verifier": "",
+                "code_verifier": verifier or "",
             })
         elif token_hash and type:
             result = client.auth.verify_otp({
@@ -250,6 +272,7 @@ def magic_link_callback(
 
     redirect = RedirectResponse(url=_app_base_url(request) + "/", status_code=303)
     set_auth_cookies(redirect, result.session)
+    redirect.delete_cookie(MAGIC_LINK_VERIFIER_COOKIE)
     return redirect
 
 
