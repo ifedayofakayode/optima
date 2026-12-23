@@ -259,6 +259,7 @@ def magic_link_callback(
                 "type": type,
             })
         else:
+            logger.warning("Magic link callback missing token. Query params: %s", dict(request.query_params))
             raise HTTPException(status_code=400, detail="Missing magic link token")
     except HTTPException:
         raise
