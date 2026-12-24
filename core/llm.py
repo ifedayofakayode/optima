@@ -10,6 +10,7 @@ logger = logging.getLogger(__name__)
 
 from pydantic import ValidationError
 
+from core import guard
 from core.prompts import SYSTEM_MESSAGE, create_prompt, RESUME_PARSE_SYSTEM_MESSAGE, create_resume_parse_prompt, create_resume_generation_prompt, COVER_LETTER_SYSTEM_MESSAGE, create_cover_letter_prompt
 from core.schemas import AnalysisResult, ConfirmableItem, ParsedResume, ResumeData, CoverLetter
 
@@ -35,6 +36,16 @@ def call_llm(client, system_message, user_prompt):
         logger.error(f"OpenAI request failed: {type(e).__name__}: {e}")
         sentry_sdk.capture_exception(e)
         return None
+
+
+def _correction(problems):
+    """Tells the AI exactly what to fix on its second try."""
+    listed = "\n".join(f"- {p}" for p in problems[:15])
+    return (
+        f"\n\nYour previous reply contained things the person never told us:\n{listed}\n"
+        "Write it again in the exact structure above. Use only the facts given, "
+        "with no invented numbers, no blanks and no square brackets."
+    )
 
 
 def analyze_resume(client, resume_text, jd_text):
@@ -91,7 +102,13 @@ def parse_resume(client, resume_text):
 
         try:
             data = json.loads(raw)                    # text -> Python dictionary
-            return ParsedResume.model_validate(data)  # dictionary -> checked object
+            parsed = ParsedResume.model_validate(data)  # dictionary -> checked object
+            parsed, problems = guard.verify_parsed(parsed, resume_text)
+            if problems and attempt < MAX_ATTEMPTS:
+                logger.warning(f"Parse attempt {attempt} added {len(problems)} unsupported item(s)")
+                prompt += _correction(problems)
+                continue
+            return parsed
         except (json.JSONDecodeError, ValidationError) as e:
             logger.error(f"Parse attempt {attempt} produced an invalid reply: {str(e)[:500]}")
 
@@ -115,27 +132,38 @@ def generate_resume(client, parsed_resume: ParsedResume, jd_text: str, confirmed
         confirmed_items
     )
 
+    last_draft = None  # a first draft we can still repair if the second try fails
+
     for attempt in range(1, MAX_ATTEMPTS + 1):
         raw = call_llm(client, SYSTEM_MESSAGE, prompt)
 
         if raw is None:
-            return None  # the request itself failed (billing, key, network), so retrying won't help
+            break  # the request itself failed (billing, key, network), so retrying won't help
 
         try:
             data = json.loads(raw)                    # text -> Python dictionary
-            return ResumeData.model_validate(data)  # dictionary -> checked object
+            draft = ResumeData.model_validate(data)  # dictionary -> checked object
+            problems = guard.resume_problems(parsed_resume, draft, confirmed_items)
+            if problems and attempt < MAX_ATTEMPTS:
+                logger.warning(f"Generation attempt {attempt} had {len(problems)} unsupported item(s)")
+                prompt += _correction(problems)
+                last_draft = draft
+                continue
+            return guard.repair_resume(parsed_resume, draft, confirmed_items)
         except (json.JSONDecodeError, ValidationError) as e:
             logger.error(f"Generation attempt {attempt} produced an invalid reply: {str(e)[:500]}")
 
             if len(prompt) > MAX_PROMPT_LENGTH:
                 logger.error(f"Prompt too long for retry ({len(prompt)} characters), giving up.")
-                return None
+                break
 
             prompt += (
                 f"\n\nYour previous reply was invalid: {str(e)[:500]}\n"
                 "Return corrected JSON only, following the exact structure above."
             )
 
+    if last_draft is not None:
+        return guard.repair_resume(parsed_resume, last_draft, confirmed_items)
     return None
 
 
@@ -158,15 +186,32 @@ def generate_cover_letter(
         why_company
     )
 
+    def finish(letter):
+        letter = guard.repair_letter(parsed_resume, letter, confirmed_items, jd_text, why_company)
+        if letter is None:
+            logger.error("Cover letter had too little supported content")
+        return letter
+
+    last_draft = None  # a first draft we can still repair if the second try fails
+
     for attempt in range(1, MAX_ATTEMPTS + 1):
         raw = call_llm(client, COVER_LETTER_SYSTEM_MESSAGE, prompt)
 
         if raw is None:
-            return None  # the request itself failed (billing, key, network), so retrying won't help
+            break  # the request itself failed (billing, key, network), so retrying won't help
 
         try:
             data = json.loads(raw)                    # text -> Python dictionary
             cover_letter = CoverLetter.model_validate(data)  # dictionary -> checked object
+            problems = guard.letter_problems(parsed_resume, cover_letter, confirmed_items, jd_text, why_company)
+            if problems and attempt < MAX_ATTEMPTS:
+                logger.warning(f"Cover letter attempt {attempt} had {len(problems)} unsupported item(s)")
+                prompt += _correction(problems)
+                last_draft = cover_letter
+                continue
+            cover_letter = finish(cover_letter)
+            if cover_letter is None:
+                return None
 
             # Validate word count
             word_count = len(cover_letter.full_text.split())
@@ -180,12 +225,12 @@ def generate_cover_letter(
 
             if len(prompt) > MAX_PROMPT_LENGTH:
                 logger.error(f"Prompt too long for retry ({len(prompt)} characters), giving up.")
-                return None
+                break
 
             prompt += (
                 f"\n\nYour previous reply was invalid: {str(e)[:500]}\n"
                 "Return corrected JSON only, following the exact structure above."
             )
 
-    return None
+    return finish(last_draft) if last_draft is not None else None
 

@@ -6,7 +6,8 @@ import logging
 import os
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from urllib.parse import quote
 
 import requests
 from dotenv import load_dotenv
@@ -14,6 +15,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 logger = logging.getLogger(__name__)
+
+# Every function here that takes `admin` needs the server-only Supabase client.
+# Customers can read their own payments but can never write to them.
 
 PAYSTACK_BASE_URL = "https://api.paystack.co"
 PAYSTACK_TIMEOUT_SECONDS = 20
@@ -37,33 +41,44 @@ def _headers():
     }
 
 
-def _parse_ts(value):
-    """Parse a Supabase timestamptz string into a timezone-aware datetime."""
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
+class PaymentCheckUnavailable(Exception):
+    """We couldn't check right now. The payment may be fine, so it should be tried again."""
 
 
-def get_payment(sb, reference):
-    """Look up a payment row by its Paystack reference."""
+def get_payment(admin, reference):
+    """Look up a payment by its reference. Returns None if there is no such payment."""
     try:
         response = (
-            sb.table("payments")
+            admin.table("payments")
             .select("*")
             .eq("reference", reference)
             .limit(1)
             .execute()
         )
-        return response.data[0] if response.data else None
     except Exception as e:
         logger.error(f"Payment lookup failed: {type(e).__name__}: {e}")
-        return None
+        raise PaymentCheckUnavailable from e
+    return response.data[0] if response.data else None
 
 
-def initialize_checkout(sb, user_id, user_email, plan_code, callback_url):
+def _record_pending(admin, user_id, reference, plan_code, amount, currency):
+    """Saves the checkout attempt. Returns False if it couldn't, so nobody is sent to pay for it."""
+    try:
+        admin.table("payments").insert({
+            "user_id": str(user_id),
+            "reference": reference,
+            "plan_code": plan_code,
+            "amount_kobo": amount,  # smallest unit: kobo for NGN, cents for USD
+            "currency": currency,
+            "status": "pending",
+        }).execute()
+        return True
+    except Exception as e:
+        logger.error(f"Recording pending payment failed: {type(e).__name__}: {e}")
+        return False
+
+
+def initialize_checkout(admin, user_id, user_email, plan_code, callback_url):
     """
     Create a Paystack checkout session for a plan.
     Returns {"success": True, "payment_url": ..., "reference": ...} on success.
@@ -76,6 +91,8 @@ def initialize_checkout(sb, user_id, user_email, plan_code, callback_url):
         return {"success": False, "error": "Payments are not configured yet"}
 
     reference = f"optima-{str(user_id)[:8]}-{uuid.uuid4().hex[:12]}"
+    if not _record_pending(admin, user_id, reference, plan_code, plan["price_kobo"], "NGN"):
+        return {"success": False, "error": "We couldn't start your payment. You have not been charged. Please try again."}
 
     try:
         response = requests.post(
@@ -84,6 +101,7 @@ def initialize_checkout(sb, user_id, user_email, plan_code, callback_url):
             json={
                 "email": user_email,
                 "amount": plan["price_kobo"],
+                "currency": "NGN",
                 "reference": reference,
                 "callback_url": callback_url,
                 "metadata": {"plan_code": plan_code, "user_id": str(user_id)},
@@ -100,19 +118,6 @@ def initialize_checkout(sb, user_id, user_email, plan_code, callback_url):
         logger.error(f"Paystack initialize error: {message}")
         return {"success": False, "error": message}
 
-    # Record the attempt so we can match the webhook/verify call later.
-    try:
-        sb.table("payments").insert({
-            "user_id": str(user_id),
-            "reference": reference,
-            "plan_code": plan_code,
-            "amount_kobo": plan["price_kobo"],
-            "status": "pending",
-        }).execute()
-    except Exception as e:
-        # The checkout URL is still valid; log and continue.
-        logger.error(f"Recording pending payment failed: {type(e).__name__}: {e}")
-
     return {
         "success": True,
         "payment_url": payload["data"]["authorization_url"],
@@ -121,22 +126,29 @@ def initialize_checkout(sb, user_id, user_email, plan_code, callback_url):
 
 
 def verify_transaction(reference):
-    """Ask Paystack directly whether a transaction succeeded. Returns the transaction data or None."""
+    """
+    Ask Paystack directly about a transaction. Returns its data, or None if Paystack doesn't know it.
+    Raises PaymentCheckUnavailable if Paystack can't answer right now.
+    """
     if not _secret_key():
-        return None
+        logger.error("PAYSTACK_SECRET_KEY is not set")
+        raise PaymentCheckUnavailable
     try:
         response = requests.get(
-            f"{PAYSTACK_BASE_URL}/transaction/verify/{reference}",
+            f"{PAYSTACK_BASE_URL}/transaction/verify/{quote(reference, safe='')}",
             headers=_headers(),
             timeout=PAYSTACK_TIMEOUT_SECONDS,
         )
         payload = response.json()
     except Exception as e:
         logger.error(f"Paystack verify failed: {type(e).__name__}: {e}")
-        return None
+        raise PaymentCheckUnavailable from e
 
-    if response.status_code != 200 or not payload.get("status"):
+    if response.status_code in (400, 404):
         return None
+    if response.status_code != 200 or not payload.get("status"):
+        logger.error(f"Paystack verify returned {response.status_code}")
+        raise PaymentCheckUnavailable
     return payload.get("data")
 
 
@@ -201,119 +213,71 @@ def verify_signing_secret_signature(raw_body, header_value):
     return False
 
 
-def activate_plan(sb, user_id, plan_code, reference):
+def _activate(admin, payment):
     """
-    Upgrade the user's profile to 'pro' for the plan's duration.
-    Safe to call twice: if the payment is already marked success, it's a no-op.
-    If the user already has time left, the new plan extends from the current expiry.
+    Marks the payment as used and extends the plan, in one database step.
+    Safe to call many times: each payment only ever counts once.
     """
-    plan = PLANS.get(plan_code)
+    plan = PLANS.get(payment["plan_code"])
     if not plan:
-        return {"success": False, "error": "Unknown plan"}
-
-    payment = get_payment(sb, reference)
-    if payment and payment.get("status") == "success":
-        return {"success": True, "already_active": True}
-
-    # profiles tables key the user differently across setups ("id" or "user_id").
-    # Read the current expiry from whichever column finds a row.
-    current_expiry = None
-    matched_column = None
-    for column in ("id", "user_id"):
-        try:
-            profile = (
-                sb.table("profiles")
-                .select("plan_expires_at")
-                .eq(column, str(user_id))
-                .limit(1)
-                .execute()
-            )
-            if profile.data:
-                matched_column = column
-                current_expiry = _parse_ts(profile.data[0].get("plan_expires_at"))
-                break
-        except Exception:
-            continue
-
-    if matched_column is None:
-        logger.error(f"Could not find a profile row for user {user_id}")
-        return {"success": False, "error": "Could not find your account profile."}
-
-    now = datetime.now(timezone.utc)
-    base = current_expiry if (current_expiry and current_expiry > now) else now
-    new_expiry = base + timedelta(days=plan["days"])
-
-    # Update, then re-read to confirm it actually changed — Supabase returns
-    # success even when RLS silently blocks an UPDATE from touching any rows.
-    profile_updated = False
-    for column in dict.fromkeys([matched_column, "id", "user_id"]):
-        try:
-            sb.table("profiles").update({
-                "plan": "pro",
-                "plan_expires_at": new_expiry.isoformat(),
-            }).eq(column, str(user_id)).execute()
-
-            check = (
-                sb.table("profiles")
-                .select("plan")
-                .eq(column, str(user_id))
-                .limit(1)
-                .execute()
-            )
-            if check.data and check.data[0].get("plan") == "pro":
-                profile_updated = True
-                break
-        except Exception as e:
-            logger.error(f"Profile update via '{column}' failed: {type(e).__name__}: {e}")
-
-    if not profile_updated:
-        logger.error(f"Profile update did not stick for user {user_id} — check profiles RLS UPDATE policy")
-        return {"success": False, "error": "Payment received, but we couldn't activate your plan. Please contact support."}
-
+        logger.error(f"Payment {payment['reference']} has unknown plan '{payment['plan_code']}'")
+        return {"success": False, "error": "We couldn't match this payment to a plan. Please contact support."}
     try:
-        sb.table("payments").update({"status": "success"}).eq("reference", reference).execute()
+        response = admin.rpc("activate_payment", {
+            "p_reference": payment["reference"], "p_days": plan["days"],
+        }).execute()
+        row = response.data[0]
     except Exception as e:
-        logger.error(f"Marking payment success failed: {type(e).__name__}: {e}")
+        logger.error(f"Activating {payment['reference']} failed: {type(e).__name__}: {e}")
+        raise PaymentCheckUnavailable from e
 
-    return {"success": True, "expires_at": new_expiry.isoformat()}
+    if row["outcome"] not in ("activated", "already_active"):
+        logger.error(f"Activating {payment['reference']} returned '{row['outcome']}'")
+        return {"success": False, "error": "We couldn't find this payment. Please contact support."}
+    return {
+        "success": True,
+        "already_active": row["outcome"] == "already_active",
+        "expires_at": row["new_expiry"],
+        "plan_code": payment["plan_code"],
+        "reference": payment["reference"],
+    }
 
 
-def confirm_payment(sb, reference, expected_user_id=None):
+def _find_payment(admin, reference, expected_user_id):
+    """Returns (payment, None), or (None, error result). expected_user_id is the logged-in customer, if any."""
+    payment = get_payment(admin, reference)
+    if not payment:
+        logger.warning(f"No payment record for reference {reference}")
+        return None, {"success": False, "error": "We couldn't find this payment. If you were charged, please contact support."}
+    if expected_user_id and str(payment.get("user_id")) != str(expected_user_id):
+        logger.warning(f"Payment {reference} was opened from a different account")
+        return None, {"success": False, "error": "This payment belongs to a different account."}
+    return payment, None
+
+
+def confirm_payment(admin, reference, expected_user_id=None):
     """
-    Full check used by the browser callback: verify with Paystack, check the
-    amount and plan match, then activate. Returns a result dict.
+    The one way a Paystack payment becomes a plan. Used by the return page and the webhook.
+    Our own record says who pays and how much; Paystack says whether it was paid.
+    Raises PaymentCheckUnavailable if it should be tried again.
     """
-    txn = verify_transaction(reference)
-    if not txn:
-        return {"success": False, "error": "We couldn't verify this payment with Paystack."}
-    if txn.get("status") != "success":
-        return {"success": False, "error": "This payment was not completed."}
+    payment, error = _find_payment(admin, reference, expected_user_id)
+    if error:
+        return error
 
-    metadata = txn.get("metadata") or {}
-    payment = get_payment(sb, reference)
+    if payment["status"] != "success":
+        txn = verify_transaction(reference)
+        if not txn:
+            return {"success": False, "error": "We couldn't verify this payment with Paystack."}
+        if txn.get("status") != "success":
+            return {"success": False, "error": "This payment was not completed."}
+        paid = (txn.get("amount"), txn.get("currency"))
+        expected = (payment["amount_kobo"], payment["currency"])
+        if paid != expected:
+            logger.error(f"Amount mismatch for {reference}: got {paid}, expected {expected}")
+            return {"success": False, "error": "Payment amount did not match the plan. Please contact support."}
 
-    plan_code = (payment or {}).get("plan_code") or metadata.get("plan_code")
-    plan = PLANS.get(plan_code)
-    if not plan:
-        return {"success": False, "error": "We couldn't match this payment to a plan."}
-
-    if txn.get("amount") != plan["price_kobo"]:
-        logger.error(f"Amount mismatch for {reference}: got {txn.get('amount')}, expected {plan['price_kobo']}")
-        return {"success": False, "error": "Payment amount did not match the plan."}
-
-    meta_user = metadata.get("user_id")
-    if expected_user_id and meta_user and meta_user != str(expected_user_id):
-        return {"success": False, "error": "This payment belongs to a different account."}
-
-    user_id = expected_user_id or meta_user or (payment or {}).get("user_id")
-    if not user_id:
-        return {"success": False, "error": "We couldn't determine which account this payment is for."}
-
-    result = activate_plan(sb, user_id, plan_code, reference)
-    if result.get("success"):
-        result["plan_code"] = plan_code
-        result["reference"] = reference
-    return result
+    return _activate(admin, payment)
 
 
 # ---------------------------------------------------------------------------
@@ -351,7 +315,7 @@ def _polar_product_id(plan_code):
     return os.getenv(plan["product_id_env"]), plan
 
 
-def initialize_polar_checkout(sb, user_id, user_email, plan_code, success_url):
+def initialize_polar_checkout(admin, user_id, user_email, plan_code, success_url):
     """
     Create a Polar checkout session for international users.
     Returns {"success": True, "payment_url": ..., "reference": "polar-<checkout_id>"}.
@@ -393,68 +357,56 @@ def initialize_polar_checkout(sb, user_id, user_email, plan_code, success_url):
         return {"success": False, "error": "Polar returned an unexpected response"}
 
     reference = f"polar-{checkout_id}"
-    try:
-        sb.table("payments").insert({
-            "user_id": str(user_id),
-            "reference": reference,
-            "plan_code": plan_code,
-            # amount_kobo stores minor units; for Polar that's USD cents
-            "amount_kobo": int(plan["price_usd"] * 100),
-            "status": "pending",
-        }).execute()
-    except Exception as e:
-        logger.error(f"Recording pending Polar payment failed: {type(e).__name__}: {e}")
+    if not _record_pending(admin, user_id, reference, plan_code, int(plan["price_usd"] * 100), "USD"):
+        return {"success": False, "error": "We couldn't start your payment. You have not been charged. Please try again."}
 
     return {"success": True, "payment_url": payload["url"], "reference": reference}
 
 
 def get_polar_checkout(checkout_id):
-    """Fetch a Polar checkout session. Returns the checkout dict or None."""
+    """
+    Fetch a Polar checkout. Returns it, or None if Polar doesn't know it.
+    Raises PaymentCheckUnavailable if Polar can't answer right now.
+    """
     if not _polar_token():
-        return None
+        logger.error("POLAR_ACCESS_TOKEN is not set")
+        raise PaymentCheckUnavailable
     try:
         response = requests.get(
-            f"{POLAR_API_BASE}/checkouts/{checkout_id}",
+            f"{POLAR_API_BASE}/checkouts/{quote(checkout_id, safe='')}",
             headers=_polar_headers(),
             timeout=POLAR_TIMEOUT_SECONDS,
         )
         payload = response.json()
     except Exception as e:
         logger.error(f"Polar checkout lookup failed: {type(e).__name__}: {e}")
+        raise PaymentCheckUnavailable from e
+    if response.status_code in (404, 422):
         return None
     if response.status_code != 200:
-        return None
+        logger.error(f"Polar checkout lookup returned {response.status_code}")
+        raise PaymentCheckUnavailable
     return payload
 
 
-def confirm_polar_payment(sb, reference, expected_user_id=None):
+def confirm_polar_payment(admin, reference, expected_user_id=None):
     """
-    Verify a Polar checkout actually succeeded, then activate the plan.
-    reference looks like "polar-<checkout_id>".
+    The one way a Polar payment becomes a plan. reference looks like "polar-<checkout_id>".
+    The price isn't compared, because Polar may add tax or apply a discount code you created.
+    Raises PaymentCheckUnavailable if it should be tried again.
     """
-    checkout_id = reference[len("polar-"):] if reference.startswith("polar-") else reference
-    checkout = get_polar_checkout(checkout_id)
-    if not checkout:
-        return {"success": False, "error": "We couldn't verify this payment with Polar."}
-    if checkout.get("status") != "succeeded":
-        return {"success": False, "error": "This payment was not completed."}
+    payment, error = _find_payment(admin, reference, expected_user_id)
+    if error:
+        return error
 
-    payment = get_payment(sb, reference)
-    plan_code = (payment or {}).get("plan_code") or (checkout.get("metadata") or {}).get("plan_code")
-    if plan_code not in POLAR_PLANS:
-        return {"success": False, "error": "We couldn't match this payment to a plan."}
+    if payment["status"] != "success":
+        checkout = get_polar_checkout(reference[len("polar-"):])
+        if not checkout:
+            return {"success": False, "error": "We couldn't verify this payment with Polar."}
+        if checkout.get("status") != "succeeded":
+            return {"success": False, "error": "This payment was not completed."}
 
-    user_id = expected_user_id or (payment or {}).get("user_id") or (checkout.get("metadata") or {}).get("user_id")
-    if not user_id:
-        return {"success": False, "error": "We couldn't determine which account this payment is for."}
-    if expected_user_id and payment and payment.get("user_id") and payment["user_id"] != str(expected_user_id):
-        return {"success": False, "error": "This payment belongs to a different account."}
-
-    result = activate_plan(sb, user_id, plan_code, reference)
-    if result.get("success"):
-        result["plan_code"] = plan_code
-        result["reference"] = reference
-    return result
+    return _activate(admin, payment)
 
 
 def verify_polar_webhook_signature(raw_body, webhook_id, timestamp, signature_header):

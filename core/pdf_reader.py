@@ -8,6 +8,7 @@ from io import BytesIO
 
 import pymupdf  # PyMuPDF, the library that reads PDF files
 from docx import Document
+from docx.oxml.ns import qn
 
 MIN_TEXT_LENGTH = 200  # fewer characters than this means the PDF is probably a scan
 
@@ -102,14 +103,49 @@ def has_readable_text(text):
     return len(text.strip()) >= MIN_TEXT_LENGTH
 
 
+def _docx_lines(part):
+    """Every line of text in reading order, including text in tables and text boxes."""
+    paragraph_tag = qn("w:p")
+    fallback_tag = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+
+    for paragraph in part.iter(paragraph_tag):
+        # Word stores each text box twice; skip the copy kept for old versions.
+        if any(parent.tag == fallback_tag for parent in paragraph.iterancestors()):
+            continue
+        pieces = []
+        for node in paragraph.iter(qn("w:t"), qn("w:tab"), qn("w:br"), qn("w:cr"), qn("w:noBreakHyphen")):
+            if next(node.iterancestors(paragraph_tag)) is not paragraph:
+                continue  # belongs to a text box inside this paragraph, which gets its own line
+            if node.tag == qn("w:t"):
+                pieces.append(node.text or "")
+            elif node.tag == qn("w:tab"):
+                if node.getparent().tag == qn("w:r"):  # a real tab, not a tab-stop setting
+                    pieces.append("\t")
+            elif node.tag == qn("w:noBreakHyphen"):
+                pieces.append("-")
+            else:
+                pieces.append("\n")
+        yield "".join(pieces)
+
+
 def read_docx(docx_bytes: bytes) -> str:
     """Extract text from a DOCX file."""
     try:
         doc = Document(BytesIO(docx_bytes))
-        text = []
-        for paragraph in doc.paragraphs:
-            text.append(paragraph.text)
-        return "\n".join(text)
+        lines = []
+
+        # Many CVs keep the name and contact details in the page header.
+        headers = []
+        for section in doc.sections:
+            for header in (section.first_page_header, section.header):
+                if not header.is_linked_to_previous:
+                    headers.append(header._element)
+
+        for part in [*headers, doc.element.body]:
+            for line in _docx_lines(part):
+                if line.strip() or (lines and lines[-1].strip()):
+                    lines.append(line)
+        return "\n".join(lines).strip()
     except Exception as e:
         logger.error(f"Failed to read DOCX: {e}")
         return ""

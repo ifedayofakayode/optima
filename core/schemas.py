@@ -89,6 +89,8 @@ class ResumeData(BaseModel):
     jobs: List[Job] = []
     education: List[School] = []
     skills: List[str] = []
+    certifications: List[str] = []
+    projects: List[str] = []
 
 
 class ParsedResume(BaseModel):

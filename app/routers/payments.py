@@ -2,6 +2,7 @@ import json
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from supabase import create_client as supabase_create_client
 from supabase.lib.client_options import SyncClientOptions
@@ -20,9 +21,10 @@ class InitializeRequest(BaseModel):
 
 
 def _admin_client():
-    """A Supabase client that bypasses row-level security. Only for webhooks."""
+    """The server-only Supabase client. It bypasses row-level security, so never use it for anything else."""
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
-        return None
+        logger.error("SUPABASE_SERVICE_ROLE_KEY is not set; payments can't work")
+        raise HTTPException(status_code=503, detail="Payments are not available right now. Please try again later.")
     return supabase_create_client(
         SUPABASE_URL,
         SUPABASE_SERVICE_ROLE_KEY,
@@ -79,12 +81,13 @@ def initialize(body: InitializeRequest, request: Request, ctx: AuthContext = Dep
         raise HTTPException(status_code=400, detail="Unknown plan")
 
     region = geo.region_for_ip(_client_ip(request))
+    admin = _admin_client()
 
     if region == "africa":
         if body.plan_code not in payments_service.PLANS:
             raise HTTPException(status_code=400, detail="Unknown plan")
         result = payments_service.initialize_checkout(
-            ctx.supabase,
+            admin,
             ctx.user.id,
             ctx.user.email,
             body.plan_code,
@@ -94,7 +97,7 @@ def initialize(body: InitializeRequest, request: Request, ctx: AuthContext = Dep
         if body.plan_code not in payments_service.POLAR_PLANS:
             raise HTTPException(status_code=400, detail="Unknown plan")
         result = payments_service.initialize_polar_checkout(
-            ctx.supabase,
+            admin,
             ctx.user.id,
             ctx.user.email,
             body.plan_code,
@@ -106,6 +109,13 @@ def initialize(body: InitializeRequest, request: Request, ctx: AuthContext = Dep
     return result
 
 
+def _confirm(admin, reference, expected_user_id=None):
+    """Checks a payment with whichever provider took it."""
+    if reference.startswith("polar-"):
+        return payments_service.confirm_polar_payment(admin, reference, expected_user_id)
+    return payments_service.confirm_payment(admin, reference, expected_user_id)
+
+
 @router.get("/verify")
 def verify(reference: str, ctx: AuthContext = Depends(get_auth_context)):
     """
@@ -115,10 +125,14 @@ def verify(reference: str, ctx: AuthContext = Depends(get_auth_context)):
     if not reference:
         raise HTTPException(status_code=400, detail="Missing payment reference")
 
-    if reference.startswith("polar-"):
-        result = payments_service.confirm_polar_payment(ctx.supabase, reference, expected_user_id=ctx.user.id)
-    else:
-        result = payments_service.confirm_payment(ctx.supabase, reference, expected_user_id=ctx.user.id)
+    try:
+        result = _confirm(_admin_client(), reference, expected_user_id=ctx.user.id)
+    except payments_service.PaymentCheckUnavailable:
+        raise HTTPException(
+            status_code=503,
+            detail="We couldn't check your payment just now. If you paid, your plan will start automatically. "
+                   "Wait a minute, then refresh this page. You don't need to pay again.",
+        )
 
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "Payment verification failed"))
@@ -158,7 +172,7 @@ async def webhook(request: Request):
     if not reference:
         return {"received": True}
 
-    _activate_from_webhook(reference)
+    await run_in_threadpool(_activate_from_webhook, reference)
     return {"received": True}
 
 
@@ -198,28 +212,18 @@ async def polar_webhook(request: Request):
     if not checkout_id:
         return {"received": True}
 
-    _activate_from_webhook(f"polar-{checkout_id}")
+    await run_in_threadpool(_activate_from_webhook, f"polar-{checkout_id}")
     return {"received": True}
 
 
 def _activate_from_webhook(reference):
-    """Shared webhook logic: find the pending payment and activate the plan."""
-    admin = _admin_client()
-    if admin is None:
-        logger.error("SUPABASE_SERVICE_ROLE_KEY is not set; cannot process webhook")
-        raise HTTPException(status_code=503, detail="Webhook is not configured")
-
-    payment = payments_service.get_payment(admin, reference)
-    if not payment:
-        logger.warning(f"Webhook for unknown reference: {reference}")
-        return
-
-    if payment.get("status") == "success":
-        return
-
-    result = payments_service.activate_plan(
-        admin, payment["user_id"], payment["plan_code"], reference
-    )
+    """
+    A webhook only tells us to go and look: the payment is still checked with the provider.
+    An error reply (503) asks the provider to send the message again later.
+    """
+    try:
+        result = _confirm(_admin_client(), reference)
+    except payments_service.PaymentCheckUnavailable:
+        raise HTTPException(status_code=503, detail="Try again later")
     if not result.get("success"):
-        logger.error(f"Webhook activation failed for {reference}: {result.get('error')}")
-        raise HTTPException(status_code=500, detail="Activation failed")
+        logger.error(f"Webhook for {reference} did not start a plan: {result.get('error')}")

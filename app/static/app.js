@@ -60,7 +60,13 @@ async function api(path, { method = "GET", body, formData } = {}) {
   return res;
 }
 
-function downloadFile(path, body, _filename) {
+async function downloadFile(path, body, _filename) {
+  // The download itself happens in a hidden frame, where errors can't be seen.
+  // Ask for the file once first, so any problem is shown to the person.
+  const check = new FormData();
+  check.append("data", JSON.stringify(body));
+  await api(path, { method: "POST", formData: check });
+
   return new Promise((resolve) => {
     let iframe = document.getElementById("optima-download-frame");
     if (!iframe) {
@@ -622,8 +628,14 @@ function bindResults() {
     }
   });
 
+  // Keep edits, so the download and the screen always match.
+  document.getElementById("cover-letter-text")?.addEventListener("input", (e) => {
+    state.coverLetter.full_text = e.target.value;
+  });
+
   document.getElementById("dl-cover-letter")?.addEventListener("click", async () => {
     try {
+      if (!state.coverLetter.full_text.trim()) throw new Error("Your cover letter is empty. Add some text, then download it again.");
       const company = safeFileName(state.coverLetter?.company_name || "cover_letter");
       await downloadFile("/api/export/cover-letter/form", state.coverLetter, `${company}_Cover_Letter.docx`);
     } catch (ex) { alert(ex.message); }

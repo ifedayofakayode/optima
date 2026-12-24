@@ -1,12 +1,72 @@
+import re
+import unicodedata
 from io import BytesIO
+from pathlib import Path
+from urllib.parse import quote
+from xml.sax.saxutils import escape
 
 from docx import Document
 from docx.shared import Pt, Cm
+from core.guard import blanks_in_resume, compose_letter, find_blanks
 from core.schemas import CoverLetter, ResumeData
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+
+# Liberation Sans looks like Arial and, unlike the built-in PDF fonts, includes
+# the letters used in Yoruba, Igbo and Hausa names, plus the naira sign.
+FONT_DIR = Path(__file__).parent / "fonts"
+FONT = "LiberationSans"
+FONT_BOLD = "LiberationSans-Bold"
+pdfmetrics.registerFont(TTFont(FONT, str(FONT_DIR / "LiberationSans-Regular.ttf")))
+pdfmetrics.registerFont(TTFont(FONT_BOLD, str(FONT_DIR / "LiberationSans-Bold.ttf")))
+
+
+class UnfinishedDocument(ValueError):
+    """The document still has blanks like [X%], so it isn't ready to send to an employer."""
+
+    def __init__(self, blanks):
+        self.blanks = list(dict.fromkeys(blanks))
+        super().__init__(
+            f"There is still a blank to fill in: {', '.join(self.blanks[:3])}. "
+            "Replace it with the real detail or remove it, then download again."
+        )
+
+
+def _clean(text):
+    """Joins letters with their accents and removes hidden characters that Word can't store."""
+    text = unicodedata.normalize("NFC", str(text or ""))
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", " ", text)
+
+
+def _cleaned(value):
+    """Applies _clean to every piece of text in the document."""
+    if isinstance(value, str):
+        return _clean(value)
+    if isinstance(value, list):
+        return [_cleaned(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _cleaned(item) for key, item in value.items()}
+    return value
+
+
+def _ready_resume(data):
+    blanks = blanks_in_resume(data)
+    if blanks:
+        raise UnfinishedDocument(blanks)
+    return type(data).model_validate(_cleaned(data.model_dump()))
+
+
+def content_disposition(name, ending, extension):
+    """A download header that works for any name, for example Ọláṣẹ́gun_Resume.pdf."""
+    words = re.findall(r"(?:[^\W_]|[\u0300-\u036f]|[-'’](?=\w))+", unicodedata.normalize("NFC", name or ""))
+    filename = "_".join([*words, ending]) + f".{extension}"
+    plain = unicodedata.normalize("NFKD", filename).encode("ascii", "ignore").decode()
+    plain = re.sub(r"[^A-Za-z0-9._-]", "", plain).lstrip("._-") or f"{ending}.{extension}"
+    return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
 
 def _style_document(doc):
@@ -32,7 +92,8 @@ def _heading(doc, text):
 
 
 def build_docx(data):
-    """Takes a ResumeData and returns the .docx file as bytes."""
+    """Takes a ResumeData and returns the .docx file as bytes. Raises UnfinishedDocument if it has blanks."""
+    data = _ready_resume(data)
     doc = Document()
     _style_document(doc)
 
@@ -79,76 +140,107 @@ def build_docx(data):
         _heading(doc, "Skills")
         doc.add_paragraph(", ".join(data.skills))
 
+    for title, items in (("Certifications", data.certifications), ("Projects", data.projects)):
+        items = [item.strip() for item in items if item.strip()]
+        if items:
+            _heading(doc, title)
+            for item in items:
+                doc.add_paragraph(item, style="List Bullet")
+
     buffer = BytesIO()
     doc.save(buffer)
     return buffer.getvalue()
 
 
 def build_pdf(data: ResumeData):
-    """Takes a ResumeData and returns the .pdf file as bytes."""
+    """Takes a ResumeData and returns the .pdf file as bytes. Raises UnfinishedDocument if it has blanks."""
+    data = _ready_resume(data)
     buffer = BytesIO()
-    doc = SimpleDocTemplate(buffer, pagesize=letter, rightMargin=72, leftMargin=72, topMargin=72, bottomMargin=18)
+    doc = SimpleDocTemplate(
+        buffer, pagesize=letter, rightMargin=72, leftMargin=72, topMargin=54, bottomMargin=54,
+        title=f"{data.full_name} Resume", author=data.full_name,
+    )
 
     styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name='CustomTitle', fontSize=18, fontName='Helvetica-Bold', spaceAfter=12))
-    styles.add(ParagraphStyle(name='CustomHeading', fontSize=12, fontName='Helvetica-Bold', spaceAfter=6, spaceBefore=12))
-    styles.add(ParagraphStyle(name='CustomBody', fontSize=10, fontName='Helvetica', spaceAfter=6))
+    # shaping=1 places accents exactly above letters such as ẹ́ (it uses the uharfbuzz package)
+    styles.add(ParagraphStyle(name='CustomTitle', fontSize=18, leading=24, fontName=FONT_BOLD, shaping=1, spaceAfter=4))
+    styles.add(ParagraphStyle(name='CustomHeading', fontSize=12, leading=15, fontName=FONT_BOLD, shaping=1, spaceAfter=6, spaceBefore=12))
+    styles.add(ParagraphStyle(name='CustomBody', fontSize=10, leading=13.5, fontName=FONT, shaping=1, spaceAfter=6))
+    styles.add(ParagraphStyle(name='CustomBullet', parent=styles['CustomBody'], leftIndent=12, bulletIndent=0,
+                              bulletFontName=FONT, spaceAfter=3))
+
+    def text(value, style):
+        # escape() keeps characters such as & and < exactly as the person wrote them
+        return Paragraph(escape(value), styles[style])
+
+    def bullet_line(value):
+        return Paragraph(escape(value.strip()), styles['CustomBullet'], bulletText='•')
 
     story = []
 
     # Name
-    story.append(Paragraph(data.full_name, styles['CustomTitle']))
+    story.append(text(data.full_name, 'CustomTitle'))
+    if data.headline:
+        story.append(text(data.headline, 'CustomBody'))
 
     # Contact line
     contact_parts = [part for part in [data.email, data.phone, data.location, data.linkedin] if part]
-    story.append(Paragraph(" | ".join(contact_parts), styles['CustomBody']))
+    story.append(text(" | ".join(contact_parts), 'CustomBody'))
     story.append(Spacer(1, 12))
 
     # Summary
     if data.summary:
-        story.append(Paragraph("Professional Summary", styles['CustomHeading']))
-        story.append(Paragraph(data.summary, styles['CustomBody']))
+        story.append(text("Professional Summary", 'CustomHeading'))
+        story.append(text(data.summary, 'CustomBody'))
         story.append(Spacer(1, 12))
 
     # Jobs
     if data.jobs:
-        story.append(Paragraph("Work Experience", styles['CustomHeading']))
+        story.append(text("Work Experience", 'CustomHeading'))
         for job in data.jobs:
-            story.append(Paragraph(f"{job.title}, {job.company}", styles['CustomHeading']))
-            story.append(Paragraph(f"{job.start} – {job.end}{' | ' + job.location if job.location else ''}", styles['CustomBody']))
+            story.append(text(f"{job.title}, {job.company}", 'CustomHeading'))
+            story.append(text(f"{job.start} – {job.end}{' | ' + job.location if job.location else ''}", 'CustomBody'))
             for bullet in job.bullets:
                 if bullet.strip():
-                    story.append(Paragraph(f"• {bullet.strip()}", styles['CustomBody']))
+                    story.append(bullet_line(bullet))
             story.append(Spacer(1, 6))
 
     # Education
     if data.education:
-        story.append(Paragraph("Education", styles['CustomHeading']))
+        story.append(text("Education", 'CustomHeading'))
         for school in data.education:
-            text = f"{school.qualification}, {school.institution}"
+            line = f"{school.qualification}, {school.institution}"
             if school.year:
-                text += f" ({school.year})"
-            story.append(Paragraph(text, styles['CustomBody']))
+                line += f" ({school.year})"
+            story.append(text(line, 'CustomBody'))
         story.append(Spacer(1, 12))
 
     # Skills
     if data.skills:
-        story.append(Paragraph("Skills", styles['CustomHeading']))
-        story.append(Paragraph(", ".join(data.skills), styles['CustomBody']))
+        story.append(text("Skills", 'CustomHeading'))
+        story.append(text(", ".join(data.skills), 'CustomBody'))
+
+    for title, items in (("Certifications", data.certifications), ("Projects", data.projects)):
+        items = [item for item in items if item.strip()]
+        if items:
+            story.append(text(title, 'CustomHeading'))
+            story.extend(bullet_line(item) for item in items)
 
     doc.build(story)
     return buffer.getvalue()
 
 
 def build_cover_letter_docx(cover_letter: CoverLetter):
-    """Takes a CoverLetter and returns the .docx file as bytes."""
+    """Returns the .docx file as bytes. The letter's full_text is used exactly as the person edited it."""
+    body = cover_letter.full_text.strip() or compose_letter(cover_letter)
+    blanks = find_blanks(body)
+    if blanks:
+        raise UnfinishedDocument(blanks)
+    cover_letter = CoverLetter.model_validate(_cleaned(cover_letter.model_dump()))
+    body = _clean(body)
+
     doc = Document()
     _style_document(doc)
-
-    # Sender info (left-aligned)
-    sender = doc.add_paragraph()
-    sender.paragraph_format.space_after = Pt(0)
-    # We don't have sender address, so skip it
 
     # Date
     from datetime import datetime
@@ -160,20 +252,10 @@ def build_cover_letter_docx(cover_letter: CoverLetter):
     if cover_letter.company_name:
         doc.add_paragraph(cover_letter.company_name)
 
-    # Greeting
-    doc.add_paragraph(cover_letter.greeting or "Dear Hiring Manager,")
-
-    # Body paragraphs
-    doc.add_paragraph(cover_letter.hook)
-    doc.add_paragraph(cover_letter.body_paragraph_1)
-    doc.add_paragraph(cover_letter.body_paragraph_2)
-    doc.add_paragraph(cover_letter.closing)
-
-    # Sign-off
-    doc.add_paragraph(cover_letter.sign_off or "Sincerely,")
-
-    # Placeholder for signature
-    doc.add_paragraph("[Your Name]")
+    # Greeting, body, sign-off and name. A blank line starts a new paragraph.
+    for paragraph in re.split(r"\n\s*\n", body.replace("\r\n", "\n")):
+        if paragraph.strip():
+            doc.add_paragraph(paragraph.strip())
 
     buffer = BytesIO()
     doc.save(buffer)

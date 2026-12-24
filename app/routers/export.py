@@ -1,7 +1,9 @@
 from fastapi import APIRouter, Depends, Form, HTTPException, Response
 
 from app.deps import AuthContext, get_auth_context
-from core.exporter import build_cover_letter_docx, build_docx, build_pdf
+from core.exporter import (
+    UnfinishedDocument, build_cover_letter_docx, build_docx, build_pdf, content_disposition,
+)
 from core.schemas import CoverLetter, ResumeData
 
 router = APIRouter(prefix="/api", tags=["export"])
@@ -13,31 +15,28 @@ def _resume_response(data: ResumeData, format: str) -> Response:
     if format not in {"docx", "pdf"}:
         raise HTTPException(status_code=400, detail="Format must be docx or pdf")
 
-    if format == "pdf":
-        content = build_pdf(data)
-        media_type = "application/pdf"
-        extension = "pdf"
-    else:
-        content = build_docx(data)
-        media_type = DOCX_MIME
-        extension = "docx"
+    try:
+        content = build_pdf(data) if format == "pdf" else build_docx(data)
+    except UnfinishedDocument as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    media_type = "application/pdf" if format == "pdf" else DOCX_MIME
 
-    filename = f"{data.full_name.replace(' ', '_')}_Resume.{extension}"
     return Response(
         content=content,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": content_disposition(data.full_name, "Resume", format)},
     )
 
 
 def _cover_letter_response(data: CoverLetter) -> Response:
-    content = build_cover_letter_docx(data)
-    company = (data.company_name or "cover_letter").replace(" ", "_")
-    filename = f"{company}_Cover_Letter.docx"
+    try:
+        content = build_cover_letter_docx(data)
+    except UnfinishedDocument as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     return Response(
         content=content,
         media_type=DOCX_MIME,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": content_disposition(data.company_name, "Cover_Letter", "docx")},
     )
 
 
