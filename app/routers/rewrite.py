@@ -33,5 +33,5 @@ def rewrite(body: RewriteRequest, ctx: AuthContext = Depends(get_auth_context)):
     if result is None:
         raise HTTPException(status_code=502, detail="We couldn't rewrite your bullet. Please try again in a moment.")
 
-    db.record_usage(ctx.supabase, kind="rewrite")
+    db.record_usage(ctx.supabase, kind="rewrite", user_id=ctx.user.id)
     return {"result": result.model_dump(mode="json")}

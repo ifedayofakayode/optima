@@ -15,6 +15,8 @@ const state = {
   history: [],
   authTab: "login",
   magicSent: false,
+  plan: "free",
+  planExpiresAt: null,
 };
 
 const IMPORTANCE_WEIGHT = { high: 3, medium: 2, low: 1 };
@@ -136,6 +138,7 @@ function showApp() {
           <button data-page="rewrite">Rewrite</button>
           <button data-page="build">Build resume</button>
           <button data-page="history">History</button>
+          <button data-page="premium">Premium</button>
           <button data-page="privacy">Privacy</button>
           <span class="muted small" id="who"></span>
           <button class="secondary" id="logout">Log out</button>
@@ -171,6 +174,9 @@ function renderPage() {
     bindBuild();
   } else if (state.page === "history") {
     pageEl.innerHTML = renderHistory();
+  } else if (state.page === "premium") {
+    pageEl.innerHTML = renderPremium();
+    bindPremium();
   } else if (state.page === "privacy") {
     pageEl.innerHTML = renderPrivacy();
     bindPrivacy();
@@ -782,6 +788,62 @@ function bindBuild() {
   });
 }
 
+/* ---------------- Premium / payments ---------------- */
+
+const PLAN_FEATURES = "Unlimited resume analyses, tailored resumes & cover letters, and bullet rewrites while your plan is active.";
+
+function renderPremium() {
+  const isPro = state.plan === "pro";
+  const expiry = state.planExpiresAt ? new Date(state.planExpiresAt).toLocaleDateString() : "";
+  return `
+  <div class="card">
+    <h2>Premium</h2>
+    <p class="muted">Pay with Paystack (cards, bank transfer). Plans are time-limited and include unlimited usage while active.</p>
+    <div id="premium-error" class="alert error hidden"></div>
+    <div id="premium-status" class="alert ${isPro ? "success" : "info"}">
+      ${isPro
+        ? `You are on <strong>Premium</strong>${expiry ? ` — active until <strong>${esc(expiry)}</strong>` : ""}. Enjoy unlimited access.`
+        : "You are on the <strong>Free</strong> plan: 3 analyses per month, 1 tailored resume and 1 cover letter per month, 30 bullet rewrites per month."}
+    </div>
+    <div id="plans-grid" class="grid cols-2"><p class="muted">Loading plans...</p></div>
+  </div>`;
+}
+
+async function bindPremium() {
+  const grid = document.getElementById("plans-grid");
+  try {
+    const res = await api("/api/payments/plans");
+    const plans = res.plans || [];
+    grid.innerHTML = plans.map((plan) => `
+      <div class="confirm-item" style="text-align:center;">
+        <h3 style="margin-top:0;">${esc(plan.label)}</h3>
+        <div style="font-size:28px;font-weight:700;">₦${Number(plan.price_naira).toLocaleString()}</div>
+        <p class="muted small">${esc(PLAN_FEATURES)}</p>
+        <button data-plan="${esc(plan.code)}" ${state.plan === "pro" ? 'class="secondary"' : ""}>
+          ${state.plan === "pro" ? "Extend plan" : "Choose plan"}
+        </button>
+      </div>`).join("");
+    grid.querySelectorAll("[data-plan]").forEach((btn) => {
+      btn.addEventListener("click", () => buyPlan(btn.dataset.plan, btn));
+    });
+  } catch (ex) {
+    grid.innerHTML = `<div class="alert error">${esc(ex.message)}</div>`;
+  }
+}
+
+async function buyPlan(planCode, btn) {
+  const err = document.getElementById("premium-error");
+  err?.classList.add("hidden");
+  if (btn) { btn.disabled = true; btn.textContent = "Redirecting to Paystack..."; }
+  try {
+    const res = await api("/api/payments/initialize", { method: "POST", body: { plan_code: planCode } });
+    window.location.href = res.payment_url;
+  } catch (ex) {
+    if (err) { err.textContent = ex.message; err.classList.remove("hidden"); }
+    if (btn) { btn.disabled = false; btn.textContent = "Choose plan"; }
+  }
+}
+
 /* ---------------- History & privacy ---------------- */
 
 async function loadHistory() {
@@ -865,14 +927,56 @@ function bindPrivacy() {
 
 /* ---------------- Boot ---------------- */
 
-async function init() {
+async function handlePaymentReturn(reference) {
+  const app = document.getElementById("app");
+  app.innerHTML = `
+  <div class="container">
+    <div class="card" style="max-width:560px;margin:48px auto;">
+      <h1>Confirming payment…</h1>
+      <p class="muted">Please wait while we verify your payment with Paystack.</p>
+    </div>
+  </div>`;
+
+  let ok = false;
+  let message = "";
+  try {
+    await api("/api/payments/verify?reference=" + encodeURIComponent(reference));
+    ok = true;
+    message = "Payment confirmed — your Premium plan is now active. Enjoy unlimited access!";
+  } catch (ex) {
+    message = ex.message || "We couldn't confirm your payment. If money was taken from your account, please contact support.";
+  }
+
+  app.innerHTML = `
+  <div class="container">
+    <div class="card" style="max-width:560px;margin:48px auto;">
+      <h1>${ok ? "Payment successful" : "Payment not confirmed"}</h1>
+      <div class="alert ${ok ? "success" : "error"}">${esc(message)}</div>
+      <button id="payment-done">Continue to Optima</button>
+    </div>
+  </div>`;
+  document.getElementById("payment-done").addEventListener("click", boot);
+}
+
+async function boot() {
+  const params = new URLSearchParams(window.location.search);
+  const reference = params.get("reference");
+  if (reference) {
+    // Paystack sends users back with ?reference=... — strip it so a refresh doesn't re-verify.
+    history.replaceState(null, "", window.location.pathname);
+    await handlePaymentReturn(reference);
+    return;
+  }
+
   try {
     const me = await api("/auth/me");
     state.user = me;
+    state.plan = me.plan || "free";
+    state.planExpiresAt = me.plan_expires_at || null;
     showApp();
   } catch (_) {
     showLogin();
   }
 }
 
-init();
+boot();

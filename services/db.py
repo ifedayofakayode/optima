@@ -4,8 +4,19 @@ logger = logging.getLogger(__name__)
 
 from datetime import datetime, timezone
 
-FREE_MONTHLY_LIMIT = 20
+FREE_MONTHLY_LIMIT = 3
+FREE_GENERATIONS_PER_MONTH = 1
 FREE_REWRITES_PER_MONTH = 30
+
+
+def _parse_ts(value):
+    """Parse a Supabase timestamptz string into a timezone-aware datetime."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 def _month_start():
@@ -30,33 +41,61 @@ def count_this_month(sb, kind="analysis"):
         return None
 
 
-def record_usage(sb, kind="analysis"):
+def record_usage(sb, kind="analysis", user_id=None):
     """Adds one use of this kind for the user."""
     try:
-        sb.table("usage").insert({"kind": kind}).execute()
+        row = {"kind": kind}
+        if user_id:
+            row["user_id"] = str(user_id)
+        sb.table("usage").insert(row).execute()
     except Exception as e:
         logger.error(f"Recording usage failed: {type(e).__name__}: {e}")
 
 def get_plan(sb):
-    """Returns 'free' or 'pro'. If anything goes wrong, treats the user as free."""
+    """Returns 'free' or 'pro'. 'pro' only counts while plan_expires_at is in the future.
+    If anything goes wrong, treats the user as free."""
     try:
-        response = sb.table("profiles").select("plan").limit(1).execute()
+        response = sb.table("profiles").select("plan, plan_expires_at").limit(1).execute()
         if response.data:
-            return response.data[0]["plan"]
+            row = response.data[0]
+            if row.get("plan") == "pro":
+                expires = _parse_ts(row.get("plan_expires_at"))
+                if expires and expires > datetime.now(timezone.utc):
+                    return "pro"
+            return "free"
     except Exception as e:
         logger.error(f"Plan check failed: {type(e).__name__}: {e}")
     return "free"
 
 
-def save_analysis(sb, job_label, overall_score, result_dict, flags_list):
+def get_plan_status(sb):
+    """Returns {'plan': 'free'|'pro', 'expires_at': iso-string|None} for the current user."""
+    try:
+        response = sb.table("profiles").select("plan, plan_expires_at").limit(1).execute()
+        if response.data:
+            row = response.data[0]
+            expires = row.get("plan_expires_at")
+            expires_dt = _parse_ts(expires)
+            if row.get("plan") == "pro" and expires_dt and expires_dt > datetime.now(timezone.utc):
+                return {"plan": "pro", "expires_at": expires}
+            return {"plan": "free", "expires_at": None}
+    except Exception as e:
+        logger.error(f"Plan status check failed: {type(e).__name__}: {e}")
+    return {"plan": "free", "expires_at": None}
+
+
+def save_analysis(sb, job_label, overall_score, result_dict, flags_list, user_id=None):
     """Saves the results of one analysis. Returns True if it worked."""
     try:
-        sb.table("analyses").insert({
+        row = {
             "job_label": job_label or None,
             "overall_score": overall_score,
             "result": result_dict,
             "flags": flags_list,
-        }).execute()
+        }
+        if user_id:
+            row["user_id"] = str(user_id)
+        sb.table("analyses").insert(row).execute()
         return True
     except Exception as e:
         logger.error(f"Saving analysis failed: {type(e).__name__}: {e}")

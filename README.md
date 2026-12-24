@@ -261,6 +261,73 @@ Database schema changes are tracked in `MIGRATIONS.md`. When deploying updates, 
 
 ---
 
+### 💳 Payments Setup (Paystack)
+
+Optima sells time-limited Premium plans via Paystack:
+
+| Plan | Price | Duration |
+|------|-------|----------|
+| Weekly | ₦1,500 | 7 days |
+| Monthly | ₦4,500 | 30 days |
+| Quarterly | ₦9,900 | 90 days |
+
+Free users get 3 analyses/month, 1 tailored resume and 1 cover letter per month, and 30 bullet rewrites per month. Premium users get unlimited access while their plan is active.
+
+**1. Database** — run this in your Supabase SQL Editor (in addition to the tables above):
+
+```sql
+-- Plan fields on the profile (extend your existing profiles table)
+ALTER TABLE public.profiles
+    ADD COLUMN IF NOT EXISTS plan TEXT NOT NULL DEFAULT 'free',
+    ADD COLUMN IF NOT EXISTS plan_expires_at TIMESTAMP WITH TIME ZONE;
+
+-- Payments table (one row per checkout attempt)
+CREATE TABLE IF NOT EXISTS public.payments (
+    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+    user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+    reference TEXT UNIQUE NOT NULL,
+    plan_code TEXT NOT NULL,
+    amount_kobo INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+ALTER TABLE public.payments ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Users can view their own payments"
+    ON public.payments FOR SELECT
+    USING (auth.uid() = user_id);
+
+CREATE POLICY "Users can insert their own payments"
+    ON public.payments FOR INSERT
+    WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "Users can update their own payments"
+    ON public.payments FOR UPDATE
+    USING (auth.uid() = user_id)
+    WITH CHECK (auth.uid() = user_id);
+```
+
+**2. Environment variables** — add to `.env`:
+
+```
+PAYSTACK_SECRET_KEY=sk_test_...        # from Paystack Dashboard → Developers → API configuration
+PAYSTACK_WEBHOOK_SECRET=whsec_...      # same page → Webhook signing secret (recommended)
+SUPABASE_SERVICE_ROLE_KEY=...          # Supabase Dashboard → Settings → API → service_role key
+```
+
+**3. Paystack webhook** — in the Paystack Dashboard go to **Settings → Webhooks** and add:
+
+```
+https://your-domain.com/api/payments/webhook
+```
+
+Paystack will POST `charge.success` events there; the endpoint verifies the `x-paystack-signature` header before activating plans. The browser redirect (`/payment/callback`) re-verifies each payment with Paystack as a fallback, so plans activate even if webhooks are delayed.
+
+**4. Testing** — use Paystack test keys and test cards (e.g. `4084084084084081`, any future expiry, CVV `408`, PIN `0000`).
+
+---
+
 ### �📂 Project Structure
 
 ```

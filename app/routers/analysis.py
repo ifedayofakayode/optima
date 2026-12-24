@@ -69,11 +69,12 @@ def analyze(
     else:
         warning = ""
 
+    plan = db.get_plan(ctx.supabase)
     used_this_month = db.count_this_month(ctx.supabase)
     if used_this_month is None:
         raise HTTPException(status_code=503, detail="We couldn't check your usage right now. Please try again in a moment.")
-    if used_this_month >= db.FREE_MONTHLY_LIMIT:
-        raise HTTPException(status_code=429, detail=f"You've used your {db.FREE_MONTHLY_LIMIT} free analyses for this month. Paid plans are coming soon.")
+    if plan != "pro" and used_this_month >= db.FREE_MONTHLY_LIMIT:
+        raise HTTPException(status_code=429, detail=f"You've used your {db.FREE_MONTHLY_LIMIT} free analyses for this month. Upgrade on the Premium page for unlimited analyses.")
 
     rate_allowed, rate_message = db.check_rate_limit(ctx.supabase)
     if not rate_allowed:
@@ -86,13 +87,14 @@ def analyze(
     overall = compute_overall_score(result)
     job_label_clean = job_label.strip()[:100] if job_label else None
 
-    db.record_usage(ctx.supabase)
+    db.record_usage(ctx.supabase, user_id=ctx.user.id)
     db.save_analysis(
         ctx.supabase,
         job_label_clean,
         overall,
         result.model_dump(mode="json"),
         [dataclasses.asdict(flag) for flag in flags],
+        user_id=ctx.user.id,
     )
 
     confirmable_items = result.confirmable_items or extract_confirmable_items(result)
