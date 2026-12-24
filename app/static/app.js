@@ -814,10 +814,16 @@ async function bindPremium() {
   try {
     const res = await api("/api/payments/plans");
     const plans = res.plans || [];
-    grid.innerHTML = plans.map((plan) => `
+    const symbol = plans[0]?.currency === "USD" ? "$" : "₦";
+    const regionNote = res.region === "africa"
+      ? "Prices shown in Naira via Paystack."
+      : "Prices shown in US Dollars via Polar.";
+    grid.innerHTML = `
+      <p class="muted small" style="grid-column:1/-1;">${esc(regionNote)}</p>` +
+      plans.map((plan) => `
       <div class="confirm-item" style="text-align:center;">
         <h3 style="margin-top:0;">${esc(plan.label)}</h3>
-        <div style="font-size:28px;font-weight:700;">₦${Number(plan.price_naira).toLocaleString()}</div>
+        <div style="font-size:28px;font-weight:700;">${symbol}${Number(plan.price).toLocaleString()}</div>
         <p class="muted small">${esc(PLAN_FEATURES)}</p>
         <button data-plan="${esc(plan.code)}" ${state.plan === "pro" ? 'class="secondary"' : ""}>
           ${state.plan === "pro" ? "Extend plan" : "Choose plan"}

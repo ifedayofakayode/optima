@@ -1,8 +1,10 @@
+import base64
 import hashlib
 import hmac
 import json
 import logging
 import os
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -312,3 +314,184 @@ def confirm_payment(sb, reference, expected_user_id=None):
         result["plan_code"] = plan_code
         result["reference"] = reference
     return result
+
+
+# ---------------------------------------------------------------------------
+# Polar.sh — international payments (USD)
+# ---------------------------------------------------------------------------
+
+POLAR_API_BASE = "https://api.polar.sh/v1"
+POLAR_TIMEOUT_SECONDS = 20
+POLAR_WEBHOOK_TOLERANCE_SECONDS = 300
+
+# Product IDs come from the Polar dashboard (Products → each product → ID).
+# Prices in USD. days must match the Paystack plans so both grant the same access.
+POLAR_PLANS = {
+    "weekly":    {"product_id_env": "POLAR_PRODUCT_WEEKLY",    "days": 7,  "label": "7 Days",  "price_usd": 5},
+    "monthly":   {"product_id_env": "POLAR_PRODUCT_MONTHLY",   "days": 30, "label": "30 Days", "price_usd": 12},
+    "quarterly": {"product_id_env": "POLAR_PRODUCT_QUARTERLY", "days": 90, "label": "90 Days", "price_usd": 24},
+}
+
+
+def _polar_token():
+    return os.getenv("POLAR_ACCESS_TOKEN")
+
+
+def _polar_headers():
+    return {
+        "Authorization": f"Bearer {_polar_token()}",
+        "Content-Type": "application/json",
+    }
+
+
+def _polar_product_id(plan_code):
+    plan = POLAR_PLANS.get(plan_code)
+    if not plan:
+        return None, None
+    return os.getenv(plan["product_id_env"]), plan
+
+
+def initialize_polar_checkout(sb, user_id, user_email, plan_code, success_url):
+    """
+    Create a Polar checkout session for international users.
+    Returns {"success": True, "payment_url": ..., "reference": "polar-<checkout_id>"}.
+    """
+    product_id, plan = _polar_product_id(plan_code)
+    if not plan:
+        return {"success": False, "error": "Unknown plan"}
+    if not product_id:
+        logger.error(f"Polar product ID for '{plan_code}' is not configured")
+        return {"success": False, "error": "This plan is not available right now"}
+    if not _polar_token():
+        logger.error("POLAR_ACCESS_TOKEN is not set")
+        return {"success": False, "error": "International payments are not configured yet"}
+
+    try:
+        response = requests.post(
+            f"{POLAR_API_BASE}/checkouts/",
+            headers=_polar_headers(),
+            json={
+                "products": [product_id],
+                "success_url": success_url,
+                "customer_email": user_email,
+                "metadata": {"plan_code": plan_code, "user_id": str(user_id), "app": "optima"},
+            },
+            timeout=POLAR_TIMEOUT_SECONDS,
+        )
+        payload = response.json()
+    except Exception as e:
+        logger.error(f"Polar checkout failed: {type(e).__name__}: {e}")
+        return {"success": False, "error": "Could not reach Polar. Please try again."}
+
+    if response.status_code not in (200, 201) or not payload.get("url"):
+        message = payload.get("detail") or payload.get("error") or "Polar rejected the checkout"
+        logger.error(f"Polar checkout error: {message}")
+        return {"success": False, "error": "Could not start payment"}
+
+    checkout_id = payload.get("id")
+    if not checkout_id:
+        return {"success": False, "error": "Polar returned an unexpected response"}
+
+    reference = f"polar-{checkout_id}"
+    try:
+        sb.table("payments").insert({
+            "user_id": str(user_id),
+            "reference": reference,
+            "plan_code": plan_code,
+            # amount_kobo stores minor units; for Polar that's USD cents
+            "amount_kobo": int(plan["price_usd"] * 100),
+            "status": "pending",
+        }).execute()
+    except Exception as e:
+        logger.error(f"Recording pending Polar payment failed: {type(e).__name__}: {e}")
+
+    return {"success": True, "payment_url": payload["url"], "reference": reference}
+
+
+def get_polar_checkout(checkout_id):
+    """Fetch a Polar checkout session. Returns the checkout dict or None."""
+    if not _polar_token():
+        return None
+    try:
+        response = requests.get(
+            f"{POLAR_API_BASE}/checkouts/{checkout_id}",
+            headers=_polar_headers(),
+            timeout=POLAR_TIMEOUT_SECONDS,
+        )
+        payload = response.json()
+    except Exception as e:
+        logger.error(f"Polar checkout lookup failed: {type(e).__name__}: {e}")
+        return None
+    if response.status_code != 200:
+        return None
+    return payload
+
+
+def confirm_polar_payment(sb, reference, expected_user_id=None):
+    """
+    Verify a Polar checkout actually succeeded, then activate the plan.
+    reference looks like "polar-<checkout_id>".
+    """
+    checkout_id = reference[len("polar-"):] if reference.startswith("polar-") else reference
+    checkout = get_polar_checkout(checkout_id)
+    if not checkout:
+        return {"success": False, "error": "We couldn't verify this payment with Polar."}
+    if checkout.get("status") != "succeeded":
+        return {"success": False, "error": "This payment was not completed."}
+
+    payment = get_payment(sb, reference)
+    plan_code = (payment or {}).get("plan_code") or (checkout.get("metadata") or {}).get("plan_code")
+    if plan_code not in POLAR_PLANS:
+        return {"success": False, "error": "We couldn't match this payment to a plan."}
+
+    user_id = expected_user_id or (payment or {}).get("user_id") or (checkout.get("metadata") or {}).get("user_id")
+    if not user_id:
+        return {"success": False, "error": "We couldn't determine which account this payment is for."}
+    if expected_user_id and payment and payment.get("user_id") and payment["user_id"] != str(expected_user_id):
+        return {"success": False, "error": "This payment belongs to a different account."}
+
+    result = activate_plan(sb, user_id, plan_code, reference)
+    if result.get("success"):
+        result["plan_code"] = plan_code
+        result["reference"] = reference
+    return result
+
+
+def verify_polar_webhook_signature(raw_body, webhook_id, timestamp, signature_header):
+    """
+    Polar uses the Standard Webhooks spec:
+      webhook-id, webhook-timestamp, webhook-signature: "v1,<base64 sig>" (may repeat)
+    Signed content: "{webhook_id}.{timestamp}.{raw body}"
+    Key: the whsec_ secret with prefix removed, base64-decoded.
+    Algorithm: HMAC-SHA256, base64-encoded.
+    """
+    secret = os.getenv("POLAR_WEBHOOK_SECRET")
+    if not secret or not webhook_id or not timestamp or not signature_header:
+        return False
+
+    try:
+        if abs(time.time() - int(timestamp)) > POLAR_WEBHOOK_TOLERANCE_SECONDS:
+            return False
+    except ValueError:
+        return False
+
+    key_material = secret[len("whsec_"):] if secret.startswith("whsec_") else secret
+    try:
+        key = base64.b64decode(key_material)
+    except Exception:
+        key = key_material.encode("utf-8")
+
+    signed_content = f"{webhook_id}.{timestamp}.".encode("utf-8") + raw_body
+
+    expected = base64.b64encode(
+        hmac.new(key, signed_content, hashlib.sha256).digest()
+    ).decode("utf-8")
+
+    # Header can contain several space-separated "v1,<sig>" entries
+    for part in signature_header.split(" "):
+        if "," not in part:
+            continue
+        version, signature = part.split(",", 1)
+        if version == "v1" and hmac.compare_digest(expected, signature):
+            return True
+    return False

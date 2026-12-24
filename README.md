@@ -263,13 +263,13 @@ Database schema changes are tracked in `MIGRATIONS.md`. When deploying updates, 
 
 ### 💳 Payments Setup (Paystack)
 
-Optima sells time-limited Premium plans via Paystack:
+Optima sells time-limited Premium plans. Visitors in African countries pay in Naira via **Paystack**; everyone else pays in USD via **Polar.sh** (which handles international sales tax as merchant of record).
 
-| Plan | Price | Duration |
-|------|-------|----------|
-| Weekly | ₦1,500 | 7 days |
-| Monthly | ₦4,500 | 30 days |
-| Quarterly | ₦9,900 | 90 days |
+| Plan | Africa (Paystack) | International (Polar) | Duration |
+|------|-------------------|-----------------------|----------|
+| Weekly | ₦1,500 | $5 | 7 days |
+| Monthly | ₦4,500 | $12 | 30 days |
+| Quarterly | ₦9,900 | $24 | 90 days |
 
 Free users get 3 analyses/month, 1 tailored resume and 1 cover letter per month, and 30 bullet rewrites per month. Premium users get unlimited access while their plan is active.
 
@@ -325,6 +325,15 @@ https://your-domain.com/api/payments/webhook
 Paystack will POST `charge.success` events there; the endpoint verifies the `x-paystack-signature` header before activating plans. The browser redirect (`/payment/callback`) re-verifies each payment with Paystack as a fallback, so plans activate even if webhooks are delayed.
 
 **4. Testing** — use Paystack test keys and test cards (e.g. `4084084084084081`, any future expiry, CVV `408`, PIN `0000`).
+
+**5. Polar.sh (international payments)** — for non-African visitors:
+
+- Create an account at [polar.sh](https://polar.sh), then create three **one-time payment** products: 7 Days ($5), 30 Days ($12), 90 Days ($24). Copy each product ID.
+- Create an **Organization Access Token** (Developers → tokens) with scopes: `checkouts:read`, `checkouts:write`, `orders:read`.
+- Add a webhook endpoint `https://your-domain.com/api/payments/polar-webhook` and subscribe to `checkout.updated` and `order.paid` events. Copy the webhook signing secret.
+- Add to `.env`: `POLAR_ACCESS_TOKEN`, `POLAR_WEBHOOK_SECRET`, and `POLAR_PRODUCT_WEEKLY` / `POLAR_PRODUCT_MONTHLY` / `POLAR_PRODUCT_QUARTERLY` (the product IDs).
+
+Region detection uses the visitor's IP via ipapi.co; African countries route to Paystack, all others to Polar. If the lookup fails, visitors see the Paystack/Naira plans (Nigeria is the primary market).
 
 ---
 
