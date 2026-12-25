@@ -24,10 +24,14 @@ PAYSTACK_TIMEOUT_SECONDS = 20
 
 # Plans users can buy. Prices are in kobo (Paystack's smallest unit: 100 kobo = 1 Naira).
 PLANS = {
-    "weekly":    {"price_kobo": 150_000, "days": 7,  "label": "7 Days"},
-    "monthly":   {"price_kobo": 450_000, "days": 30, "label": "30 Days"},
-    "quarterly": {"price_kobo": 990_000, "days": 90, "label": "90 Days"},
+    "weekly":    {"price_kobo": 150_000, "days": 7,  "jobs": 20,  "label": "7 days"},
+    "monthly":   {"price_kobo": 450_000, "days": 30, "jobs": 50,  "label": "30 days"},
+    "quarterly": {"price_kobo": 990_000, "days": 90, "jobs": 150, "label": "90 days"},
 }
+
+
+# Plans shown for sale. "quarterly" is off sale for launch, but anyone who already paid for it keeps it.
+ON_SALE = ("weekly", "monthly")
 
 
 def _secret_key():
@@ -291,14 +295,19 @@ POLAR_WEBHOOK_TOLERANCE_SECONDS = 300
 # Product IDs come from the Polar dashboard (Products → each product → ID).
 # Prices in USD. days must match the Paystack plans so both grant the same access.
 POLAR_PLANS = {
-    "weekly":    {"product_id_env": "POLAR_PRODUCT_WEEKLY",    "days": 7,  "label": "7 Days",  "price_usd": 5},
-    "monthly":   {"product_id_env": "POLAR_PRODUCT_MONTHLY",   "days": 30, "label": "30 Days", "price_usd": 12},
-    "quarterly": {"product_id_env": "POLAR_PRODUCT_QUARTERLY", "days": 90, "label": "90 Days", "price_usd": 24},
+    "weekly":    {"product_id_env": "POLAR_PRODUCT_WEEKLY",    "days": 7,  "label": "7 days",  "price_usd": 5},
+    "monthly":   {"product_id_env": "POLAR_PRODUCT_MONTHLY",   "days": 30, "label": "30 days", "price_usd": 12},
+    "quarterly": {"product_id_env": "POLAR_PRODUCT_QUARTERLY", "days": 90, "label": "90 days", "price_usd": 24},
 }
 
 
 def _polar_token():
     return os.getenv("POLAR_ACCESS_TOKEN")
+
+
+def polar_is_ready():
+    """Dollar prices are only offered once every Polar setting is in place."""
+    return bool(_polar_token() and all(os.getenv(POLAR_PLANS[code]["product_id_env"]) for code in ON_SALE))
 
 
 def _polar_headers():

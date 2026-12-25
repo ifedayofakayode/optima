@@ -3,11 +3,27 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Optima</title>
+  <title>Optima: a CV made for the job you want</title>
+  <meta name="description" content="Upload your CV, paste the job advert, and get a CV made for that job. Nothing made up. Your first one is free." />
+  <meta name="theme-color" content="#ffffff" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a6b45'/%3E%3Cpath d='M9 10h14M9 16h14M9 22h8' stroke='%23fff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <div id="app"></div>
+  <header class="top">
+    <a class="brand" href="#/">Optima</a>
+    <nav id="nav" aria-label="Main"></nav>
+  </header>
+  <main id="app" tabindex="-1"><noscript>Optima needs JavaScript. Please turn it on in your browser.</noscript></main>
+  <footer class="foot" id="foot"></footer>
+  <dialog id="ask">
+    <h2 id="ask-title"></h2>
+    <p id="ask-text"></p>
+    <div class="stack">
+      <button class="danger" id="ask-yes"></button>
+      <button class="plain" id="ask-no">Cancel</button>
+    </div>
+  </dialog>
   <script src="/static/app.js"></script>
 </body>
 </html>

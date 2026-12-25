@@ -157,7 +157,7 @@ def test_letter_with_nothing_true_is_refused():
 def fake_ai(monkeypatch, *replies):
     prompts, replies = [], list(replies)
 
-    def call(client, system, prompt):
+    def call(client, system, prompt, max_tokens=4000):
         prompts.append(prompt)
         reply = replies.pop(0)
         return reply if reply is None or isinstance(reply, str) else reply.model_dump_json()

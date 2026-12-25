@@ -11,15 +11,17 @@ logger = logging.getLogger(__name__)
 from pydantic import ValidationError
 
 from core import guard
-from core.prompts import SYSTEM_MESSAGE, create_prompt, RESUME_PARSE_SYSTEM_MESSAGE, create_resume_parse_prompt, create_resume_generation_prompt, COVER_LETTER_SYSTEM_MESSAGE, create_cover_letter_prompt
-from core.schemas import AnalysisResult, ConfirmableItem, ParsedResume, ResumeData, CoverLetter
+from core.prompts import SYSTEM_MESSAGE, create_prompt, RESUME_PARSE_SYSTEM_MESSAGE, create_resume_parse_prompt, create_resume_generation_prompt, COVER_LETTER_SYSTEM_MESSAGE, create_cover_letter_prompt, create_job_check_prompt
+from core.safety import clean_untrusted_text
+from core.schemas import AnalysisResult, ConfirmableItem, JobCheck, ParsedResume, ResumeData, CoverLetter
 
 MODEL = "gpt-6-luna"  # change the model here, and only here
 MAX_ATTEMPTS = 2      # first try plus one retry
-MAX_PROMPT_LENGTH = 15000  # maximum length of the prompt
+MAX_PROMPT_LENGTH = 60000  # maximum length of the prompt, in characters
+FULL_CV_TOKENS = 12000  # room for a long CV, so the reply is never cut off half way
 
 
-def call_llm(client, system_message, user_prompt):
+def call_llm(client, system_message, user_prompt, max_tokens=4000):
     """Sends a prompt to the AI and returns the raw reply text, or None on failure."""
     try:
         response = client.chat.completions.create(
@@ -28,7 +30,7 @@ def call_llm(client, system_message, user_prompt):
                 {"role": "system", "content": system_message},
                 {"role": "user", "content": user_prompt},
             ],
-            max_completion_tokens=4000,
+            max_completion_tokens=max_tokens,
             response_format={"type": "json_object"},
         )
         return response.choices[0].message.content
@@ -90,12 +92,53 @@ def analyze_resume(client, resume_text, jd_text):
     return None
 
 
+MAX_REQUIREMENTS = 10
+MAX_QUESTIONS = 5
+
+
+def check_job(client, resume_text, job_text):
+    """Reads a job advert against the CV. Returns a JobCheck, or None if it could not get a valid one."""
+    prompt = create_job_check_prompt(resume_text, job_text)
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        raw = call_llm(client, SYSTEM_MESSAGE, prompt)
+        if raw is None:
+            return None  # the request itself failed, so retrying won't help
+        try:
+            check = JobCheck.model_validate(json.loads(raw))
+        except (json.JSONDecodeError, ValidationError) as e:
+            logger.error(f"Job check attempt {attempt} produced an invalid reply: {str(e)[:500]}")
+            prompt += "\n\nYour previous reply was invalid. Return corrected JSON only, in the exact structure above."
+            continue
+
+        questions, seen = [], set()
+        for question in check.questions:
+            key = question.name.strip().casefold()
+            if key and key not in seen:
+                seen.add(key)
+                if not question.question.strip() or len(question.question) > 200:
+                    question.question = f"The job asks for {question.name.strip()}. Do you have this?"
+                questions.append(question)
+
+        # Only warn about a place if the advert really says it.
+        advert = " ".join(clean_untrusted_text(job_text).split()).casefold()
+        quote = " ".join(check.place.quote.split())
+        if not (check.place.places.strip() and quote and quote.casefold() in advert):
+            check.place.limited = False
+        check.place.quote = quote[:300]
+
+        return check.model_copy(update={
+            "requirements": check.requirements[:MAX_REQUIREMENTS], "questions": questions[:MAX_QUESTIONS],
+        })
+    return None
+
+
 def parse_resume(client, resume_text):
     """Parse resume text into structured ParsedResume, or None if it could not get a valid one."""
     prompt = create_resume_parse_prompt(resume_text)
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        raw = call_llm(client, RESUME_PARSE_SYSTEM_MESSAGE, prompt)
+        raw = call_llm(client, RESUME_PARSE_SYSTEM_MESSAGE, prompt, FULL_CV_TOKENS)
 
         if raw is None:
             return None  # the request itself failed (billing, key, network), so retrying won't help
@@ -135,7 +178,7 @@ def generate_resume(client, parsed_resume: ParsedResume, jd_text: str, confirmed
     last_draft = None  # a first draft we can still repair if the second try fails
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        raw = call_llm(client, SYSTEM_MESSAGE, prompt)
+        raw = call_llm(client, SYSTEM_MESSAGE, prompt, FULL_CV_TOKENS)
 
         if raw is None:
             break  # the request itself failed (billing, key, network), so retrying won't help

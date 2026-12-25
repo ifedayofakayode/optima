@@ -1,15 +1,13 @@
 import json
 import logging
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
-from supabase import create_client as supabase_create_client
-from supabase.lib.client_options import SyncClientOptions
-from supabase_auth import SyncMemoryStorage
 
-from app.config import APP_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_URL
-from app.deps import AuthContext, get_auth_context
+from app.config import APP_URL
+from app.deps import AuthContext, admin_client, client_ip, get_auth_context
 from services import geo, payments as payments_service
 
 router = APIRouter(prefix="/api/payments", tags=["payments"])
@@ -18,91 +16,53 @@ logger = logging.getLogger(__name__)
 
 class InitializeRequest(BaseModel):
     plan_code: str
+    currency: Literal["NGN", "USD"] = "NGN"
 
 
-def _admin_client():
-    """The server-only Supabase client. It bypasses row-level security, so never use it for anything else."""
-    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
-        logger.error("SUPABASE_SERVICE_ROLE_KEY is not set; payments can't work")
-        raise HTTPException(status_code=503, detail="Payments are not available right now. Please try again later.")
-    return supabase_create_client(
-        SUPABASE_URL,
-        SUPABASE_SERVICE_ROLE_KEY,
-        options=SyncClientOptions(storage=SyncMemoryStorage(), auto_refresh_token=False),
-    )
-
-
-def _client_ip(request: Request):
-    """Real visitor IP — Render and most hosts put it in X-Forwarded-For."""
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else ""
-
-
-def _public_plans(region):
-    """Shape plans for the frontend: same codes, different currency/provider."""
-    if region == "africa":
-        return [
-            {
-                "code": code,
-                "label": plan["label"],
-                "days": plan["days"],
-                "provider": "paystack",
-                "currency": "NGN",
-                "price": plan["price_kobo"] / 100,
-            }
-            for code, plan in payments_service.PLANS.items()
-        ]
+def _plans(currency):
+    source = payments_service.PLANS if currency == "NGN" else payments_service.POLAR_PLANS
     return [
         {
             "code": code,
-            "label": plan["label"],
-            "days": plan["days"],
-            "provider": "polar",
-            "currency": "USD",
-            "price": plan["price_usd"],
+            "label": source[code]["label"],
+            "jobs": payments_service.PLANS[code]["jobs"],
+            "price": source[code]["price_kobo"] / 100 if currency == "NGN" else source[code]["price_usd"],
         }
-        for code, plan in payments_service.POLAR_PLANS.items()
+        for code in payments_service.ON_SALE
     ]
 
 
 @router.get("/plans")
 def list_plans(request: Request):
-    """Public: plans for the visitor's region (NGN via Paystack for Africa, USD via Polar elsewhere)."""
-    region = geo.region_for_ip(_client_ip(request))
-    return {"region": region, "plans": _public_plans(region)}
+    """Public: prices in each currency we can take, and which one to show first."""
+    prices = {"NGN": _plans("NGN")}
+    first = "NGN"
+    if payments_service.polar_is_ready():
+        prices["USD"] = _plans("USD")
+        if geo.region_for_ip(client_ip(request)) != "africa":
+            first = "USD"
+    return {"prices": prices, "first": first}
 
 
 @router.post("/initialize")
-def initialize(body: InitializeRequest, request: Request, ctx: AuthContext = Depends(get_auth_context)):
-    """Start a checkout with the provider for the user's region. Returns the URL to redirect to."""
-    if body.plan_code not in payments_service.PLANS and body.plan_code not in payments_service.POLAR_PLANS:
-        raise HTTPException(status_code=400, detail="Unknown plan")
+def initialize(body: InitializeRequest, ctx: AuthContext = Depends(get_auth_context)):
+    """Start a checkout in the currency the person chose. Returns the URL to redirect to."""
+    if body.plan_code not in payments_service.ON_SALE:
+        raise HTTPException(status_code=400, detail="That pass isn't on sale.")
+    admin = admin_client()
 
-    region = geo.region_for_ip(_client_ip(request))
-    admin = _admin_client()
-
-    if region == "africa":
-        if body.plan_code not in payments_service.PLANS:
-            raise HTTPException(status_code=400, detail="Unknown plan")
+    if body.currency == "NGN":
         result = payments_service.initialize_checkout(
-            admin,
-            ctx.user.id,
-            ctx.user.email,
-            body.plan_code,
+            admin, ctx.user.id, ctx.user.email, body.plan_code,
             callback_url=f"{APP_URL}/payment/callback",
         )
-    else:
-        if body.plan_code not in payments_service.POLAR_PLANS:
-            raise HTTPException(status_code=400, detail="Unknown plan")
+    elif payments_service.polar_is_ready():
         result = payments_service.initialize_polar_checkout(
-            admin,
-            ctx.user.id,
-            ctx.user.email,
-            body.plan_code,
+            admin, ctx.user.id, ctx.user.email, body.plan_code,
             success_url=f"{APP_URL}/payment/callback?reference=polar-{{CHECKOUT_ID}}",
         )
+    else:
+        raise HTTPException(status_code=400, detail="We can't take dollars yet. Please choose naira.")
 
     if not result.get("success"):
         raise HTTPException(status_code=502, detail=result.get("error", "Could not start payment"))
@@ -126,7 +86,7 @@ def verify(reference: str, ctx: AuthContext = Depends(get_auth_context)):
         raise HTTPException(status_code=400, detail="Missing payment reference")
 
     try:
-        result = _confirm(_admin_client(), reference, expected_user_id=ctx.user.id)
+        result = _confirm(admin_client(), reference, expected_user_id=ctx.user.id)
     except payments_service.PaymentCheckUnavailable:
         raise HTTPException(
             status_code=503,
@@ -222,7 +182,7 @@ def _activate_from_webhook(reference):
     An error reply (503) asks the provider to send the message again later.
     """
     try:
-        result = _confirm(_admin_client(), reference)
+        result = _confirm(admin_client(), reference)
     except payments_service.PaymentCheckUnavailable:
         raise HTTPException(status_code=503, detail="Try again later")
     if not result.get("success"):

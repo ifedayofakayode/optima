@@ -1,12 +1,15 @@
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 from fastapi import HTTPException, Request, Response
 
-from app.config import IS_PRODUCTION, SUPABASE_ANON_KEY, SUPABASE_URL
+from app.config import IS_PRODUCTION, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_URL
 from supabase import create_client as supabase_create_client
 from supabase.lib.client_options import SyncClientOptions
 from supabase_auth import SyncMemoryStorage, SyncSupportedStorage
+
+logger = logging.getLogger(__name__)
 
 ACCESS_COOKIE = "sb_access_token"
 REFRESH_COOKIE = "sb_refresh_token"
@@ -45,6 +48,26 @@ def create_client(storage=None, flow_type=None):
             flow_type=flow_type or "pkce",
         ),
     )
+
+
+def admin_client():
+    """The server-only Supabase client. It ignores the "own rows only" rules, so use it only where that's needed."""
+    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+        logger.error("SUPABASE_SERVICE_ROLE_KEY is not set")
+        raise HTTPException(status_code=503, detail="This isn't available right now. Please try again later.")
+    return supabase_create_client(
+        SUPABASE_URL,
+        SUPABASE_SERVICE_ROLE_KEY,
+        options=SyncClientOptions(storage=SyncMemoryStorage(), auto_refresh_token=False),
+    )
+
+
+def client_ip(request: Request):
+    """Real visitor IP. Render and most hosts put it in X-Forwarded-For."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else ""
 
 
 def set_auth_cookies(response: Response, session):

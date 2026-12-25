@@ -103,6 +103,34 @@ def has_readable_text(text):
     return len(text.strip()) >= MIN_TEXT_LENGTH
 
 
+MAX_CV_PAGES = 15
+
+
+def _with_linkedin(text, links):
+    """Adds the LinkedIn address when the CV only shows it as a clickable word."""
+    if "linkedin.com" not in text.lower():
+        for link in links:
+            if "linkedin.com/" in (link or "").lower():
+                return f"{text}\nLinkedIn: {link}"
+    return text
+
+
+def read_pdf(pdf_bytes: bytes) -> str:
+    """Extract text from a PDF. Returns an empty string if it can't be read."""
+    try:
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+            if doc.needs_pass:
+                return ""
+            text, links = [], []
+            for page in doc.pages(0, min(doc.page_count, MAX_CV_PAGES)):
+                text.append(page.get_text())
+                links += [link.get("uri") for link in page.get_links()]
+        return _with_linkedin("".join(text).replace("\x00", "").strip(), links)
+    except Exception as e:
+        logger.error(f"Failed to read PDF: {e}")
+        return ""
+
+
 def _docx_lines(part):
     """Every line of text in reading order, including text in tables and text boxes."""
     paragraph_tag = qn("w:p")
@@ -145,7 +173,8 @@ def read_docx(docx_bytes: bytes) -> str:
             for line in _docx_lines(part):
                 if line.strip() or (lines and lines[-1].strip()):
                     lines.append(line)
-        return "\n".join(lines).strip()
+        links = [rel.target_ref for rel in doc.part.rels.values() if rel.is_external]
+        return _with_linkedin("\n".join(lines).strip(), links)
     except Exception as e:
         logger.error(f"Failed to read DOCX: {e}")
         return ""

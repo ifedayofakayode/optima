@@ -1,5 +1,6 @@
 import re
 import unicodedata
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
@@ -57,7 +58,16 @@ def _ready_resume(data):
     blanks = blanks_in_resume(data)
     if blanks:
         raise UnfinishedDocument(blanks)
-    return type(data).model_validate(_cleaned(data.model_dump()))
+    data = type(data).model_validate(_cleaned(data.model_dump()))
+    # Leave out anything the person emptied while editing.
+    return data.model_copy(update={
+        "jobs": [j for j in data.jobs if _joined(j.title, j.company)],
+        "education": [s for s in data.education if _joined(s.qualification, s.institution)],
+    })
+
+
+def _joined(*parts, by=", "):
+    return by.join(part.strip() for part in parts if part and part.strip())
 
 
 def content_disposition(name, ending, extension):
@@ -119,9 +129,9 @@ def build_docx(data):
             line = doc.add_paragraph()
             line.paragraph_format.space_before = Pt(6)
             line.paragraph_format.space_after = Pt(0)
-            title = line.add_run(f"{job.title}, {job.company}")
+            title = line.add_run(_joined(job.title, job.company))
             title.bold = True
-            dates = f"{job.start} – {job.end}"
+            dates = _joined(job.start, job.end, by=" – ")
             place = f" | {job.location}" if job.location else ""
             doc.add_paragraph(dates + place).paragraph_format.space_after = Pt(2)
             for bullet in job.bullets:
@@ -131,7 +141,7 @@ def build_docx(data):
     if data.education:
         _heading(doc, "Education")
         for school in data.education:
-            text = f"{school.qualification}, {school.institution}"
+            text = _joined(school.qualification, school.institution)
             if school.year:
                 text += f" ({school.year})"
             doc.add_paragraph(text)
@@ -198,8 +208,8 @@ def build_pdf(data: ResumeData):
     if data.jobs:
         story.append(text("Work Experience", 'CustomHeading'))
         for job in data.jobs:
-            story.append(text(f"{job.title}, {job.company}", 'CustomHeading'))
-            story.append(text(f"{job.start} – {job.end}{' | ' + job.location if job.location else ''}", 'CustomBody'))
+            story.append(text(_joined(job.title, job.company), 'CustomHeading'))
+            story.append(text(_joined(_joined(job.start, job.end, by=" – "), job.location, by=" | "), 'CustomBody'))
             for bullet in job.bullets:
                 if bullet.strip():
                     story.append(bullet_line(bullet))
@@ -209,7 +219,7 @@ def build_pdf(data: ResumeData):
     if data.education:
         story.append(text("Education", 'CustomHeading'))
         for school in data.education:
-            line = f"{school.qualification}, {school.institution}"
+            line = _joined(school.qualification, school.institution)
             if school.year:
                 line += f" ({school.year})"
             story.append(text(line, 'CustomBody'))
@@ -230,21 +240,42 @@ def build_pdf(data: ResumeData):
     return buffer.getvalue()
 
 
-def build_cover_letter_docx(cover_letter: CoverLetter):
-    """Returns the .docx file as bytes. The letter's full_text is used exactly as the person edited it."""
+def _ready_letter(cover_letter):
+    """Returns (letter, its paragraphs), using full_text exactly as the person edited it."""
     body = cover_letter.full_text.strip() or compose_letter(cover_letter)
     blanks = find_blanks(body)
     if blanks:
         raise UnfinishedDocument(blanks)
     cover_letter = CoverLetter.model_validate(_cleaned(cover_letter.model_dump()))
-    body = _clean(body)
+    paragraphs = re.split(r"\n\s*\n", _clean(body).replace("\r\n", "\n"))
+    return cover_letter, [p.strip() for p in paragraphs if p.strip()]
+
+
+def _letter_date():
+    return datetime.now().strftime("%B %d, %Y").replace(" 0", " ")
+
+
+def build_cover_letter_pdf(cover_letter: CoverLetter):
+    """Returns the letter as a .pdf file. Raises UnfinishedDocument if it has blanks."""
+    cover_letter, paragraphs = _ready_letter(cover_letter)
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=letter, rightMargin=72, leftMargin=72, topMargin=72, bottomMargin=72,
+                            title="Cover letter")
+    style = ParagraphStyle(name="Letter", fontName=FONT, shaping=1, fontSize=11, leading=15.5, spaceAfter=11)
+    lines = [_letter_date(), cover_letter.company_name, *paragraphs]
+    doc.build([Paragraph(escape(line).replace("\n", "<br/>"), style) for line in lines if line])
+    return buffer.getvalue()
+
+
+def build_cover_letter_docx(cover_letter: CoverLetter):
+    """Returns the letter as a .docx file. Raises UnfinishedDocument if it has blanks."""
+    cover_letter, paragraphs = _ready_letter(cover_letter)
 
     doc = Document()
     _style_document(doc)
 
     # Date
-    from datetime import datetime
-    doc.add_paragraph(datetime.now().strftime("%B %d, %Y"))
+    doc.add_paragraph(_letter_date())
 
     # Recipient info
     if cover_letter.recipient_name:
@@ -253,9 +284,8 @@ def build_cover_letter_docx(cover_letter: CoverLetter):
         doc.add_paragraph(cover_letter.company_name)
 
     # Greeting, body, sign-off and name. A blank line starts a new paragraph.
-    for paragraph in re.split(r"\n\s*\n", body.replace("\r\n", "\n")):
-        if paragraph.strip():
-            doc.add_paragraph(paragraph.strip())
+    for paragraph in paragraphs:
+        doc.add_paragraph(paragraph)
 
     buffer = BytesIO()
     doc.save(buffer)

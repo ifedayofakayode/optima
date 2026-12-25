@@ -120,3 +120,32 @@ class CoverLetter(BaseModel):
     closing: str = ""  # Brief closing
     sign_off: str = ""  # e.g., "Sincerely,"
     full_text: str = ""  # Complete cover letter as text
+
+
+class JobRequirement(BaseModel):
+    name: str
+    found: bool
+
+
+class JobQuestion(BaseModel):
+    """Something the job wants that the CV doesn't show."""
+    name: str                      # e.g. "Zendesk"
+    question: str                  # e.g. "The job asks for Zendesk. Have you used it?"
+    category: Literal["skill", "tool", "experience", "certification", "domain"] = "domain"
+    importance: Literal["high", "medium", "low"] = "medium"
+
+
+class JobPlace(BaseModel):
+    """Whether the job can only hire people who live somewhere the person doesn't."""
+    limited: bool = False
+    places: str = ""
+    quote: str = ""                # the advert's own words
+
+
+class JobCheck(BaseModel):
+    """What the app learns from a job advert before asking its questions."""
+    job_title: str = ""
+    company: str = ""
+    requirements: List[JobRequirement]
+    questions: List[JobQuestion] = Field(default_factory=list)
+    place: JobPlace = Field(default_factory=JobPlace)

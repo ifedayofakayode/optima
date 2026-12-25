@@ -76,7 +76,7 @@ def admin(monkeypatch):
         dict(user_id=ADA, reference="r1", plan_code="weekly", amount_kobo=150_000, currency="NGN", status="pending"),
         dict(user_id=ADA, reference="polar-c1", plan_code="monthly", amount_kobo=1200, currency="USD", status="pending"),
     ]
-    monkeypatch.setattr(routes, "_admin_client", lambda: fake)
+    monkeypatch.setattr(routes, "admin_client", lambda: fake)
     monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test_x")
     monkeypatch.setenv("PAYSTACK_WEBHOOK_SECRET", "whsec_test")
     monkeypatch.setenv("POLAR_ACCESS_TOKEN", "token")
@@ -204,7 +204,6 @@ def test_polar_payment(web, admin, monkeypatch):
 
 
 def test_checkout_is_recorded_before_anyone_pays(web, admin, monkeypatch):
-    monkeypatch.setattr(routes.geo, "region_for_ip", lambda ip: "africa")
     sent = provider(monkeypatch, method="post", status=True, data={"authorization_url": "https://pay.example"})
     reply = web[0].post("/api/payments/initialize", json={"plan_code": "monthly", "amount": 1})
     row = admin.rows[-1]
@@ -213,19 +212,39 @@ def test_checkout_is_recorded_before_anyone_pays(web, admin, monkeypatch):
     assert sent.sent["amount"] == 450_000 and sent.sent["currency"] == "NGN"
 
 
-@pytest.mark.parametrize("region", ["africa", "international"])
-def test_nobody_is_sent_to_pay_if_it_cannot_be_recorded(web, admin, monkeypatch, region):
-    monkeypatch.setattr(routes.geo, "region_for_ip", lambda ip: region)
+@pytest.mark.parametrize("currency", ["NGN", "USD"])
+def test_nobody_is_sent_to_pay_if_it_cannot_be_recorded(web, admin, monkeypatch, currency):
+    monkeypatch.setenv("POLAR_PRODUCT_WEEKLY", "p0")
     monkeypatch.setenv("POLAR_PRODUCT_MONTHLY", "p1")
     provider(monkeypatch, method="post", status=True, id="c9", url="https://pay.example",
              data={"authorization_url": "https://pay.example"})
     admin.broken = True
-    reply = web[0].post("/api/payments/initialize", json={"plan_code": "monthly"})
+    reply = web[0].post("/api/payments/initialize", json={"plan_code": "monthly", "currency": currency})
     assert reply.status_code == 502 and "not been charged" in reply.json()["detail"]
 
 
 def test_missing_server_key_is_a_clear_error(web, monkeypatch):
     monkeypatch.undo()
-    monkeypatch.setattr(routes, "SUPABASE_SERVICE_ROLE_KEY", None)
+    monkeypatch.setattr("app.deps.SUPABASE_SERVICE_ROLE_KEY", None)
     reply = web[0].get("/api/payments/verify?reference=r1")
-    assert reply.status_code == 503 and "not available" in reply.json()["detail"]
+    assert reply.status_code == 503 and "available" in reply.json()["detail"]
+
+
+def test_dollars_are_only_offered_when_polar_is_set_up(web, admin, monkeypatch):
+    client, _ = web
+    monkeypatch.setattr(routes.geo, "region_for_ip", lambda ip: "international")
+    for name in ("POLAR_PRODUCT_WEEKLY", "POLAR_PRODUCT_MONTHLY"):
+        monkeypatch.delenv(name, raising=False)
+    plans = client.get("/api/payments/plans").json()
+    assert list(plans["prices"]) == ["NGN"] and plans["first"] == "NGN"
+    assert client.post("/api/payments/initialize", json={"plan_code": "weekly", "currency": "USD"}).status_code == 400
+    monkeypatch.setenv("POLAR_PRODUCT_WEEKLY", "p0")
+    monkeypatch.setenv("POLAR_PRODUCT_MONTHLY", "p1")
+    plans = client.get("/api/payments/plans").json()
+    assert plans["first"] == "USD" and [p["price"] for p in plans["prices"]["USD"]] == [5, 12]
+
+
+def test_90_days_is_off_sale(web, admin):
+    client, _ = web
+    assert [p["code"] for p in client.get("/api/payments/plans").json()["prices"]["NGN"]] == ["weekly", "monthly"]
+    assert client.post("/api/payments/initialize", json={"plan_code": "quarterly"}).status_code == 400

@@ -9,7 +9,6 @@ from supabase_auth.helpers import generate_pkce_challenge, generate_pkce_verifie
 
 from app.config import APP_URL, IS_PRODUCTION
 from app.deps import AuthContext, DictStorage, clear_auth_cookies, create_client, get_auth_context, set_auth_cookies
-from services import db
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 logger = logging.getLogger(__name__)
@@ -334,14 +333,3 @@ def logout(ctx: AuthContext = Depends(get_auth_context), response: Response = Re
     finally:
         clear_auth_cookies(response)
     return {"ok": True}
-
-
-@router.get("/me")
-def me(ctx: AuthContext = Depends(get_auth_context)):
-    plan_status = db.get_plan_status(ctx.supabase)
-    return {
-        "id": ctx.user.id,
-        "email": ctx.user.email,
-        "plan": plan_status["plan"],
-        "plan_expires_at": plan_status["expires_at"],
-    }
